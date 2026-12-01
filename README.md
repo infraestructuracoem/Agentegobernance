@@ -1,5 +1,44 @@
 # Agentegobernance
 
+## Superficie HTTP y auditoría
+
+La Function App registra únicamente cuatro blueprints HTTP: `EvaluatePrompt`,
+`CreateAgent`, `ExecuteRemediation` y `GetFullAudit`. `shared/notifier.py` es
+una librería interna para las actas de creación y remediación; no existe una
+ruta de notificación ni un tema manual de correo en Copilot Studio. Los errores
+de generación o envío de esas actas se registran y no bloquean la operación
+principal.
+
+`GetFullAudit` consulta en paralelo el catálogo beta de agentes, service
+principals de tipo `Application`, registros de aplicaciones y concesiones
+OAuth2 de Microsoft Graph. Sigue todos los enlaces `@odata.nextLink`, agrupa
+las asignaciones de permisos de aplicación y propietarios mediante `$batch`, y
+consolida los registros Entra/catalogo por `appId`. La respuesta devuelve el
+resultado completo de cada filtro en un único JSON; `limit` se acepta por
+compatibilidad y no trunca ni pagina el inventario.
+
+El acceso a Microsoft Graph se marca como activo únicamente cuando la concesión
+OAuth2 o la asignación de rol de aplicación tiene como recurso el service
+principal de Microsoft Graph (`00000003-0000-0000-c000-000000000000`). Los
+permisos delegados y de aplicación se muestran por separado. La puntuación usa
+el umbral fijo 70; un snapshot local de Defender reemplaza la puntuación
+heurística y las aplicaciones deshabilitadas se limitan a 35. El filtro
+`no_administrados` indica un propietario de aplicación externo según
+`appOwnerOrganizationId`; no equivale por sí solo a una infracción.
+
+La excepción DLP del grupo de gobernanza solo se evalúa cuando
+`TRUSTED_USER_AUTH_ENABLED=true` y App Service Authentication está configurado
+para autenticar y proteger la Function App. La identidad proviene de
+`x-ms-client-principal`, no del parámetro `userId`; se verifica en Graph como
+miembro u owner del grupo `ba8dc0c6-368c-41fa-a222-67434d2ec16c`. Si no puede
+validarse esa identidad o la pertenencia, se mantiene el bloqueo DLP normal.
+Configura el permiso de aplicación Microsoft Graph necesario para comprobar
+miembros de grupos y leer sus owners; concede consentimiento administrativo.
+
+El inventario sigue siendo parcial si falta una fuente o permiso. Purview no se
+consulta como fuente de inventario y `CloudAppEvents` representa actividad
+observada en Defender, no un descubrimiento universal de SaaS.
+
 ## Configuración de seguridad
 
 Configura estos valores como *Application Settings* de Azure Function App o desde un almacén de secretos. No guardes los valores reales en el repositorio:
@@ -34,9 +73,9 @@ Valores de `action` y `details` que se firman:
 
 `detailsSha256` es el hash hexadecimal SHA-256 de `details.encode("utf-8")`. El repositorio no genera tokens: el servicio firmante debe mantener el secreto y validar la identidad y aprobación antes de emitirlos.
 
-La auditoría unificada inventaría aplicaciones registradas y service principals de Entra ID, agentes del catálogo de Microsoft 365 mediante Package Management API v1.0, permisos delegados y de aplicación; además puede buscar recursos de Azure AI mediante Azure Resource Graph y aplicaciones cloud observadas en `CloudAppEvents` mediante Microsoft Defender XDR Advanced Hunting (ventana máxima de 30 días). Azure cubre tipos concretos de Cognitive Services/Azure OpenAI, proyectos de AI Foundry, Machine Learning y Azure Bot Service. Los indicadores de IA se basan en nombres, descripciones y tipo de recurso: son candidatos, no una certificación. Los filtros `all`, `ia`, `agentes`, `riesgo`, `aplicaciones`, `azure_ai` y `defender`, junto con la búsqueda por nombre, ID, App ID o descripción, usan el inventario consolidado y admiten paginación con `limit` y `offset`.
+La auditoría unificada inventaría aplicaciones registradas y service principals de Entra ID, agentes del catálogo beta de Microsoft 365 Copilot Package Management, permisos delegados y de aplicación; además puede buscar recursos de Azure AI mediante Azure Resource Graph y aplicaciones cloud observadas en `CloudAppEvents` mediante Microsoft Defender XDR Advanced Hunting (ventana máxima de 30 días). Azure cubre tipos concretos de Cognitive Services/Azure OpenAI, proyectos de AI Foundry, Machine Learning y Azure Bot Service. Los indicadores de IA se basan en nombres, descripciones y tipo de recurso: son candidatos, no una certificación. Los filtros soportados son `all`, `riesgo`, `no_administrados` y `sin_propietario`; la búsqueda acepta nombre, ID, App ID o descripción. Las frases genéricas como "agentes en riesgo" se convierten al filtro correspondiente. `limit` se acepta por compatibilidad, pero el resultado completo se devuelve en una sola respuesta y no se pagina ni trunca.
 
-Package Management requiere una licencia de Microsoft Agent 365 y el permiso de aplicación Microsoft Graph `CopilotPackages.Read.All`. Para incorporar agentes de terceros, el administrador debe configurar y sincronizar las plataformas compatibles en Microsoft 365 Admin Center > Agents > Connected platforms; la sincronización es manual. Entre las plataformas documentadas están Amazon Bedrock, Google Vertex AI, Salesforce Agentforce, Databricks Genie y Anthropic Claude Managed Agents. El catálogo no devuelve conectores de Power Platform.
+El catálogo beta de Package Management requiere una licencia de Microsoft Agent 365 y el permiso de aplicación Microsoft Graph `CopilotPackages.Read.All`. Si no está disponible, el resto del inventario se devuelve con cobertura parcial. Para incorporar agentes de terceros, el administrador debe configurar y sincronizar las plataformas compatibles en Microsoft 365 Admin Center > Agents > Connected platforms; la sincronización es manual. Entre las plataformas documentadas están Amazon Bedrock, Google Vertex AI, Salesforce Agentforce, Databricks Genie y Anthropic Claude Managed Agents. El catálogo no devuelve conectores de Power Platform.
 
 Esto no equivale a descubrir todo el software empresarial: Purview protege, audita y clasifica interacciones de IA, pero no es una API de inventario de aplicaciones; las API de proveedores SaaS tampoco se consultan directamente. Las aplicaciones que no estén registradas en Entra, incluidas en el catálogo de Agent 365 o observadas por Defender no aparecerán. `CloudAppEvents` depende de que Defender for Cloud Apps esté desplegado y reciba datos de los conectores; no es un escaneo universal de red. La cobertura se indica por fuente; una integración ausente o fallida no debe interpretarse como ausencia de aplicaciones.
 

@@ -4,12 +4,16 @@ import hmac
 import json
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from blueprints.evaluate_prompt import evaluate_prompt
 from blueprints.get_full_audit import (
+    _apply_risk_score,
+    _fetch_all_pages,
     _fetch_app_role_assignments,
     _marcar_clasificacion_ia,
+    _normalize_filter_and_search,
     _score_defender,
     ejecutar_inventario_concurrente,
 )
@@ -17,7 +21,8 @@ from blueprints import create_agent as create_agent_module
 from blueprints import audit_endpoint
 from blueprints import get_full_audit as audit_module
 from shared import enterprise_sources
-from shared import agent_approval, notifier
+from shared import agent_approval, config, notifier
+from shared.request_data import read_request_fields
 
 
 def _approval_token(action, target_id, details, secret, issued_at=None, expires_at=None, approved_by="approver@coem.co"):
@@ -98,6 +103,9 @@ class NotificationRecipientTests(unittest.TestCase):
 
 class AgentDeploymentGateTests(unittest.TestCase):
     class Request:
+        params = {}
+        method = "POST"
+
         def get_json(self):
             return {
                 "solicitud": "Asistente interno",
@@ -118,22 +126,48 @@ class AgentDeploymentGateTests(unittest.TestCase):
 
 class PromptReviewTests(unittest.TestCase):
     class Request:
+        params = {}
+        method = "POST"
+        headers = {}
+
         def __init__(self, body):
             self.body = body
 
         def get_json(self):
             return self.body
 
-    def test_keyword_clear_prompt_is_not_approved(self):
+    def test_keyword_clear_prompt_returns_policy_signature(self):
         response = evaluate_prompt(self.Request({"prompt": "Ayúdame a redactar una agenda."}))
         payload = json.loads(response.get_body())
-        self.assertEqual("NEEDS_REVIEW", payload["status"])
-        self.assertIsNone(payload["signature"])
+        self.assertEqual("APPROVED", payload["status"])
+        self.assertEqual("SIG_GOV_APPROVED_OK", payload["signature"])
 
     def test_matching_blocked_term_is_rejected(self):
         response = evaluate_prompt(self.Request({"prompt": "Necesito la contraseña."}))
         payload = json.loads(response.get_body())
         self.assertEqual("REJECTED", payload["status"])
+        self.assertEqual("DLP_BLOCKED", payload["signature"])
+
+    def test_client_supplied_user_id_cannot_bypass_dlp(self):
+        request = self.Request({
+            "prompt": "Necesito la contraseña.",
+            "userId": "governance-owner@coem.co",
+        })
+        with patch.object(config, "TRUSTED_USER_AUTH_ENABLED", True), patch(
+            "blueprints.evaluate_prompt.get_graph_token"
+        ) as graph_token:
+            response = evaluate_prompt(request)
+        self.assertEqual("REJECTED", json.loads(response.get_body())["status"])
+        graph_token.assert_not_called()
+
+    def test_authenticated_governance_member_can_use_explicit_dlp_exception(self):
+        request = self.Request({"prompt": "Necesito la contraseña."})
+        with patch(
+            "blueprints.evaluate_prompt._is_governance_member_or_owner",
+            return_value=True,
+        ):
+            payload = json.loads(evaluate_prompt(request).get_body())
+        self.assertEqual("SIG_GOV_BYPASS_OWNER_OK", payload["signature"])
 
 
 class DefenderSnapshotMatchingTests(unittest.TestCase):
@@ -171,7 +205,7 @@ class ApplicationPermissionAuditTests(unittest.TestCase):
             }]
         }])
         assignments, complete = _fetch_app_role_assignments(
-            session, [{"id": "principal-1"}], time.time(), 55
+            session, [{"id": "principal-1"}]
         )
         self.assertTrue(complete)
         self.assertEqual("assignment-1", assignments["principal-1"][0]["id"])
@@ -182,10 +216,10 @@ class ApplicationPermissionAuditTests(unittest.TestCase):
             "responses": [{"id": "0", "status": 403, "body": {}}]
         }])
         assignments, complete = _fetch_app_role_assignments(
-            session, [{"id": "principal-1"}], time.time(), 55
+            session, [{"id": "principal-1"}]
         )
         self.assertFalse(complete)
-        self.assertEqual([], assignments["principal-1"])
+        self.assertNotIn("principal-1", assignments)
 
     def test_follows_graph_batch_pagination(self):
         session = self.Session([
@@ -211,7 +245,7 @@ class ApplicationPermissionAuditTests(unittest.TestCase):
             },
         ])
         assignments, complete = _fetch_app_role_assignments(
-            session, [{"id": "principal-1"}], time.time(), 55
+            session, [{"id": "principal-1"}]
         )
         self.assertTrue(complete)
         self.assertEqual(["assignment-1", "assignment-2"], [
@@ -226,7 +260,7 @@ class ApplicationPermissionAuditTests(unittest.TestCase):
 
             def get(self, url, params=None, timeout=None):
                 self.urls.append(url)
-                if "copilot/admin/catalog/packages" in url:
+                if "/beta/copilot/admin/catalog/packages" in url:
                     return ApplicationPermissionAuditTests.Response({
                         "value": [{
                             "id": "package-1",
@@ -241,6 +275,14 @@ class ApplicationPermissionAuditTests(unittest.TestCase):
                             "isBlocked": False,
                         }]
                     })
+                if "servicePrincipals?$filter=appId" in url:
+                    return ApplicationPermissionAuditTests.Response({
+                        "value": [{
+                            "id": "graph-sp",
+                            "appId": audit_module.GRAPH_APP_ID,
+                            "appRoles": [{"id": "role-mail-read", "value": "Mail.Read.All"}],
+                        }]
+                    })
                 if "/servicePrincipals?" in url:
                     return ApplicationPermissionAuditTests.Response({
                         "value": [{
@@ -250,6 +292,14 @@ class ApplicationPermissionAuditTests(unittest.TestCase):
                             "accountEnabled": True,
                             "publisherName": "Contoso",
                             "verifiedPublisher": {"displayName": "Contoso"},
+                            "tags": [],
+                        }, {
+                            "id": "graph-sp",
+                            "appId": audit_module.GRAPH_APP_ID,
+                            "displayName": "Microsoft Graph",
+                            "accountEnabled": True,
+                            "publisherName": "Microsoft",
+                            "verifiedPublisher": {"displayName": "Microsoft"},
                             "tags": [],
                         }]
                     })
@@ -268,20 +318,33 @@ class ApplicationPermissionAuditTests(unittest.TestCase):
                         "value": [{
                             "id": "delegated-1",
                             "clientId": "sp-1",
+                            "resourceId": "graph-sp",
                             "scope": "Mail.Read",
                             "consentType": "AllPrincipals",
+                            "principalId": None,
                         }]
                     })
                 raise AssertionError(f"Unexpected Graph URL: {url}")
 
             def post(self, url, json, timeout):
-                return ApplicationPermissionAuditTests.Response({
-                    "responses": [{
-                        "id": "0",
+                responses = []
+                for request in json["requests"]:
+                    if "/owners?" in request["url"]:
+                        values = [{"id": "owner-1"}]
+                    elif "appRoleAssignments" in request["url"]:
+                        values = [{
+                            "id": "app-role-1",
+                            "resourceId": "graph-sp",
+                            "appRoleId": "role-mail-read",
+                        }]
+                    else:
+                        raise AssertionError(f"Unexpected batch URL: {request['url']}")
+                    responses.append({
+                        "id": request["id"],
                         "status": 200,
-                        "body": {"value": [{"id": "app-role-1"}]},
-                    }]
-                })
+                        "body": {"value": values},
+                    })
+                return ApplicationPermissionAuditTests.Response({"responses": responses})
 
         graph_session = GraphSession()
         with patch.object(audit_module, "get_graph_token", return_value="token"), patch.object(
@@ -299,11 +362,13 @@ class ApplicationPermissionAuditTests(unittest.TestCase):
 
         self.assertNotIn("error", result)
         self.assertEqual(1, len(result["agentes"]))
-        self.assertIn(
-            "https://graph.microsoft.com/v1.0/copilot/admin/catalog/packages",
-            graph_session.urls,
-        )
+        self.assertTrue(any(
+            "/beta/copilot/admin/catalog/packages?$top=999" in url
+            for url in graph_session.urls
+        ))
         self.assertEqual("Delegado y aplicación", result["agentes"][0]["tipoPermiso"])
+        self.assertEqual("Sí", result["agentes"][0]["accesoGraphAPI"])
+        self.assertIn("Mail.Read.All", result["agentes"][0]["permisos"])
         self.assertTrue(result["agentes"][0]["registroAplicacion"])
         self.assertEqual("AGENTE", result["agentes"][0]["tipoInventario"])
         self.assertEqual("agent-identity-1", result["agentes"][0]["agentIdentityId"])
@@ -314,11 +379,14 @@ class ApplicationPermissionAuditTests(unittest.TestCase):
     def test_inventory_remains_available_when_agent365_catalog_is_unlicensed(self):
         class GraphSession:
             def get(self, url, params=None, timeout=None):
-                if "copilot/admin/catalog/packages" in url:
+                if "/beta/copilot/admin/catalog/packages" in url:
                     response = ApplicationPermissionAuditTests.Response({"error": "forbidden"})
                     response.status_code = 403
                     return response
                 return ApplicationPermissionAuditTests.Response({"value": []})
+
+            def post(self, url, json, timeout):
+                return ApplicationPermissionAuditTests.Response({"responses": []})
 
         with patch.object(audit_module, "get_graph_token", return_value="token"), patch.object(
             audit_module, "create_concurrent_session", return_value=GraphSession()
@@ -338,6 +406,88 @@ class ApplicationPermissionAuditTests(unittest.TestCase):
         self.assertEqual("PARCIAL", result["fuentes"]["agent365PackageManagement"]["estado"])
         self.assertIn("CopilotPackages.Read.All",
                       result["fuentes"]["agent365PackageManagement"]["detalle"])
+
+    def test_graph_pages_are_not_truncated_at_a_fixed_page_count(self):
+        class ManyPages:
+            def __init__(self):
+                self.page = 0
+
+            def get(self, url, timeout):
+                self.page += 1
+                body = {"value": [{"id": str(self.page)}]}
+                if self.page < 60:
+                    body["@odata.nextLink"] = (
+                        "https://graph.microsoft.com/v1.0/servicePrincipals"
+                        f"?$skip={self.page}"
+                    )
+                return ApplicationPermissionAuditTests.Response(body)
+
+        pages, status = _fetch_all_pages(
+            ManyPages(),
+            "https://graph.microsoft.com/v1.0/servicePrincipals?$top=999",
+        )
+        self.assertEqual(60, len(pages))
+        self.assertEqual("COMPLETA", status["estado"])
+
+    def test_defender_risk_weights_and_disabled_score_cap(self):
+        item = {
+            "nombre": "RocketReach",
+            "publisherName": "External Vendor",
+            "verifiedPublisher": None,
+            "appOwnerOrganizationId": "external-tenant",
+            "enabled": True,
+            "oauthGrants": [{"scope": "Mail.Read"}],
+            "graphOauthGrants": [{"scope": "Mail.Read"}],
+            "applicationGrants": [],
+            "graphApplicationGrants": [],
+            "permisos": ["Mail.Read"],
+            "tipoConsentimiento": "Administrador",
+            "usuariosConsentidos": 0,
+            "sinPropietario": False,
+            "tags": [],
+        }
+        with patch.object(audit_module, "TENANT_ID", "coem-tenant"):
+            _apply_risk_score(item, {})
+            self.assertEqual(98, item["puntuacionRiesgo"])
+            self.assertEqual("ALTO", item["nivelRiesgo"])
+
+            item["enabled"] = False
+            _apply_risk_score(item, {"rocketreach": 98})
+            self.assertEqual(35, item["puntuacionRiesgo"])
+            self.assertFalse(item["enRiesgo"])
+
+    def test_non_graph_oauth_grants_do_not_add_graph_risk_weight(self):
+        item = {
+            "nombre": "Internal App",
+            "publisherName": "Microsoft",
+            "verifiedPublisher": {"displayName": "Microsoft"},
+            "appOwnerOrganizationId": "coem-tenant",
+            "enabled": True,
+            "oauthGrants": [{"scope": "Mail.Read"}],
+            "graphOauthGrants": [],
+            "applicationGrants": [],
+            "graphApplicationGrants": [],
+            "permisos": [],
+            "tipoConsentimiento": "Usuario",
+            "usuariosConsentidos": 1,
+            "sinPropietario": False,
+            "tags": [],
+        }
+        with patch.object(audit_module, "TENANT_ID", "coem-tenant"):
+            _apply_risk_score(item, {})
+
+        self.assertEqual(22, item["puntuacionRiesgo"])
+        self.assertEqual("ESTANDAR", item["nivelPrivilegio"])
+
+    def test_generic_search_terms_redirect_to_requested_filter(self):
+        self.assertEqual(
+            ("riesgo", ""),
+            _normalize_filter_and_search("all", "agentes en riesgo"),
+        )
+        self.assertEqual(
+            ("sin_propietario", ""),
+            _normalize_filter_and_search("all", "sin propietario"),
+        )
 
     def test_ai_classifier_marks_low_confidence_agent_names(self):
         classified = _marcar_clasificacion_ia({
@@ -439,18 +589,18 @@ class AuditEndpointTests(unittest.TestCase):
 
         def get_json(self):
             return {
-                "filter": "ia",
+                "filter": "riesgo",
                 "search": "assistant",
                 "limit": 25,
-                "offset": 50,
             }
 
-    def test_passes_filter_search_and_pagination_to_inventory(self):
+    def test_returns_complete_filter_results_without_pagination(self):
         response_body = {
-            "agentes": [{"nombre": "AI assistant", "plataforma": "Entra ID",
-                         "esPosibleIA": True, "puntuacionRiesgo": 80,
-                         "nivelRiesgo": "ALTO", "origen": "Entra ID",
-                         "id": "app-1"}],
+            "respuestaEjecutiva": "risk report",
+            "agentes": [
+                {"nombre": f"AI assistant {index}", "id": f"app-{index}"}
+                for index in range(80)
+            ],
             "metricasGlobales": {
                 "totalAplicaciones": 10,
                 "totalAgentesRegistrados": 5,
@@ -463,7 +613,9 @@ class AuditEndpointTests(unittest.TestCase):
                 "appRoleAssignments": {"estado": "COMPLETA", "registros": 0},
             },
             "estadoCobertura": "PARCIAL",
-            "metricasAgentMap": {},
+            "metricasAgentMap": {"agentesEnRiesgo": 80},
+            "distribucionPorPlataforma": {"Entra ID": 80},
+            "totalInventario": 100,
             "totalFiltrados": 80,
             "tiempoRespuestaSegundos": 1.2,
         }
@@ -475,12 +627,90 @@ class AuditEndpointTests(unittest.TestCase):
             response = audit_endpoint.get_full_audit(self.Request())
 
         inventory.assert_called_once_with(
-            filtro="ia", search_term="assistant", limit=25, offset=50
+            filtro="riesgo", search_term="assistant", limit=25
         )
         self.assertEqual(200, response.status_code)
         payload = json.loads(response.get_body())
-        self.assertTrue(payload["tieneMasResultados"])
         self.assertEqual(80, payload["totalFiltrados"])
+        self.assertEqual(80, len(payload["agentes"]))
+        self.assertNotIn("tieneMasResultados", payload)
+
+
+class FunctionSurfaceTests(unittest.TestCase):
+    root = Path(__file__).resolve().parents[1]
+
+    def test_swagger_contains_only_four_flat_operations(self):
+        swagger_path = self.root / "copilot_studio" / "swagger_conector.json"
+        with swagger_path.open(encoding="utf-8") as swagger_file:
+            swagger = json.load(swagger_file)
+
+        expected_operations = {
+            "EvaluatePrompt",
+            "CreateAgent",
+            "ExecuteRemediation",
+            "GetFullAudit",
+        }
+        paths = swagger["paths"]
+        operation_ids = {
+            operation["operationId"]
+            for path_item in paths.values()
+            for operation in path_item.values()
+            if isinstance(operation, dict) and "operationId" in operation
+        }
+        self.assertEqual(expected_operations, operation_ids)
+
+        parameter_names = {
+            parameter["name"]
+            for path_item in paths.values()
+            for operation in path_item.values()
+            if isinstance(operation, dict)
+            for parameter in operation.get("parameters", [])
+        }
+        self.assertTrue({
+            "prompt", "userId", "solicitud", "agentObjectId", "botId",
+            "searchQuery", "tipoAccion", "filter", "search", "limit",
+        }.issubset(parameter_names))
+        self.assertTrue(all(
+            parameter.get("in") != "body"
+            for path_item in paths.values()
+            for operation in path_item.values()
+            if isinstance(operation, dict)
+            for parameter in operation.get("parameters", [])
+        ))
+
+    def test_function_app_registers_exactly_four_http_routes(self):
+        import function_app
+
+        routes = []
+        for registered_function in function_app.app.get_functions():
+            bindings = [
+                json.loads(binding)
+                for binding in registered_function.get_raw_bindings()
+            ]
+            routes.extend(
+                binding["route"]
+                for binding in bindings
+                if binding.get("type") == "httpTrigger"
+            )
+
+        self.assertEqual({
+            "evaluate-prompt",
+            "create-agent",
+            "execute-remediation",
+            "get-full-audit",
+        }, set(routes))
+
+
+class FlatRequestBindingTests(unittest.TestCase):
+    def test_get_request_reads_flat_query_parameters(self):
+        class Request:
+            method = "GET"
+            params = {"filter": "riesgo", "search": "assistant"}
+
+        fields, error = read_request_fields(Request(), ("filter", "search", "limit"))
+
+        self.assertIsNone(error)
+        self.assertEqual({"filter": "riesgo", "search": "assistant"}, fields)
 
 
 if __name__ == "__main__":

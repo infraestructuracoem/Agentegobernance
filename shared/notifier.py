@@ -1,6 +1,6 @@
 import html
+import logging
 import re
-import requests
 from datetime import datetime, timezone
 from shared.config import (
     ALLOWED_NOTIFICATION_DOMAINS,
@@ -8,7 +8,8 @@ from shared.config import (
     CORREO_NOTIFICACIONES_TI,
     FUNCTION_APP_NAME,
 )
-from shared.graph_client import get_graph_token, create_concurrent_session
+
+logger = logging.getLogger(__name__)
 
 
 def _validar_destinatario(destinatario: str) -> bool:
@@ -29,28 +30,46 @@ def enviar_correo_html(asunto: str, cuerpo_html: str, destinatario: str = CORREO
     if not _validar_destinatario(destino):
         return False, "Dirección inválida o dominio no autorizado para notificaciones."
 
-    token = get_graph_token()
-    if not token:
-        return False, "No se pudo obtener token de autenticación con Microsoft Graph API."
-
-    session = create_concurrent_session(token)
-    url_mail = f"https://graph.microsoft.com/v1.0/users/{CORREO_REMITENTE_TI}/sendMail"
-    payload = {
-        "message": {
-            "subject": asunto,
-            "body": {"contentType": "HTML", "content": cuerpo_html},
-            "toRecipients": [{"emailAddress": {"address": destino}}]
-        },
-        "saveToSentItems": True
-    }
-
     try:
+        from shared.graph_client import create_concurrent_session, get_graph_token
+
+        token = get_graph_token()
+        if not token:
+            return False, "No se pudo autenticar; la notificación no fue enviada."
+        session = create_concurrent_session(token)
+        url_mail = f"https://graph.microsoft.com/v1.0/users/{CORREO_REMITENTE_TI}/sendMail"
+        payload = {
+            "message": {
+                "subject": asunto,
+                "body": {"contentType": "HTML", "content": cuerpo_html},
+                "toRecipients": [{"emailAddress": {"address": destino}}]
+            },
+            "saveToSentItems": True
+        }
         resp = session.post(url_mail, json=payload, timeout=12)
         if resp.status_code in [200, 202]:
             return True, f"Correo enviado exitosamente a {destino}."
-        return False, f"Error Graph API ({resp.status_code}): {resp.text}"
-    except requests.RequestException as ex:
-        return False, f"Excepción al enviar correo: {str(ex)}"
+        logger.warning("Graph sendMail returned HTTP %s.", resp.status_code)
+        return False, "Graph no aceptó la notificación; la operación principal continúa."
+    except Exception:
+        logger.exception("Internal notification failed; the main operation continues.")
+        return False, "No se pudo enviar la notificación; la operación principal continúa."
+
+
+def enviar_acta_interna_segura(
+    asunto: str,
+    titulo: str,
+    color_acento: str,
+    badge: str,
+    detalles: dict,
+    destinatario: str = CORREO_NOTIFICACIONES_TI,
+) -> tuple[bool, str]:
+    try:
+        cuerpo_html = construir_html_evento(titulo, color_acento, badge, detalles)
+        return enviar_correo_html(asunto, cuerpo_html, destinatario)
+    except Exception:
+        logger.exception("Internal report generation failed; the main operation continues.")
+        return False, "No se pudo generar o enviar el acta; la operación principal continúa."
 
 def construir_html_auditoria(agents_data: list, criterio: str, metricas: dict | None = None) -> str:
     rows_list = []

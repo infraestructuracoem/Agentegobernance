@@ -4,8 +4,9 @@ import requests
 import azure.functions as func
 from shared.config import PALABRAS_PROHIBIDAS, CORREO_NOTIFICACIONES_TI, FUNCTION_APP_NAME
 from shared.graph_client import normalizar_texto, get_graph_token, create_concurrent_session
-from shared.notifier import enviar_correo_html, construir_html_evento
+from shared.notifier import enviar_acta_interna_segura
 from shared.agent_approval import validar_aprobacion_operacion
+from shared.request_data import read_request_fields
 
 bp_create = func.Blueprint()
 
@@ -13,18 +14,13 @@ GUID_PATTERN = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-
 
 @bp_create.route(route="create-agent", auth_level=func.AuthLevel.FUNCTION, methods=["POST"])
 def create_agent(req: func.HttpRequest) -> func.HttpResponse:
-    try:
-        body = req.get_json()
-    except ValueError:
+    body, error = read_request_fields(
+        req,
+        ("solicitud", "agentObjectId", "recipientEmail", "approvalToken"),
+    )
+    if error:
         return func.HttpResponse(
-            json.dumps({"status": "ERROR", "message": "Cuerpo JSON inválido."}, ensure_ascii=False),
-            status_code=400,
-            mimetype="application/json"
-        )
-
-    if not isinstance(body, dict):
-        return func.HttpResponse(
-            json.dumps({"status": "ERROR", "message": "El cuerpo debe ser un objeto JSON."}, ensure_ascii=False),
+            json.dumps({"status": "ERROR", "message": error}, ensure_ascii=False),
             status_code=400,
             mimetype="application/json"
         )
@@ -183,7 +179,11 @@ def create_agent(req: func.HttpRequest) -> func.HttpResponse:
         f"3. SOPORTE Y ESCALAMIENTO: Reportar incidentes a {CORREO_NOTIFICACIONES_TI}."
     )
 
-    html_acta = construir_html_evento(
+    enviado, msg_correo = enviar_acta_interna_segura(
+        asunto=(
+            f"[GOBERNANZA IA] {'Agente desplegado' if agent_object_id else 'Solicitud de agente'}: "
+            f"{solicitud_raw[:50]}"
+        ),
         titulo="ACTA DE PREAPROBACIÓN DE AGENTE IA" if not agent_object_id else "ACTA DE APROBACIÓN Y DESPLIEGUE GLOBAL DE AGENTE IA",
         color_acento="#238636",
         badge="PREAPROBACIÓN PENDIENTE" if not agent_object_id else "APROBADO GLOBAL",
@@ -193,15 +193,8 @@ def create_agent(req: func.HttpRequest) -> func.HttpResponse:
             "Estado Entra ID / M365": vinculacion_estado,
             "Controles DLP": "Lista heurística sin coincidencias; no sustituye una revisión de seguridad",
             "Infraestructura": FUNCTION_APP_NAME
-        }
-    )
-    enviado, msg_correo = enviar_correo_html(
-        asunto=(
-            f"[GOBERNANZA IA] {'Agente desplegado' if agent_object_id else 'Solicitud de agente'}: "
-            f"{solicitud_raw[:50]}"
-        ),
-        cuerpo_html=html_acta,
-        destinatario=recipient_email
+        },
+        destinatario=recipient_email,
     )
 
     respuesta_ejecutiva = (

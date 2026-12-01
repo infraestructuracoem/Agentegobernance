@@ -14,6 +14,7 @@ beginDialog:
       - auditoria general
       - resumen de gobernanza
       - inventario de agentes
+      - inventario total de aplicaciones
       - buscar agente
       - buscar aplicación
       - buscar aplicacion
@@ -32,23 +33,14 @@ beginDialog:
             title: Todos los aplicativos
             text: all
           - kind: MessageBack
-            title: Posibles agentes o aplicativos de IA
-            text: ia
-          - kind: MessageBack
-            title: Agentes del catálogo de Microsoft 365
-            text: agentes
-          - kind: MessageBack
             title: Aplicativos en riesgo
             text: riesgo
           - kind: MessageBack
-            title: Aplicaciones de Entra ID
-            text: aplicaciones
+            title: No administrados (propietario externo)
+            text: no_administrados
           - kind: MessageBack
-            title: Recursos de Azure AI
-            text: azure_ai
-          - kind: MessageBack
-            title: Aplicaciones observadas por Defender
-            text: defender
+            title: Sin propietario
+            text: sin_propietario
       entity: StringPrebuiltEntity
 
     - kind: Question
@@ -63,13 +55,12 @@ beginDialog:
       connectionReference: new_AGENTEDEGOBERNANZAAI.shared_ai-20gateway-20gobernanza-20-5f626c20bd67509e27-d8b224eb308a1780.66aee60cbaef4ebe9907d88730ade18a
       connectionProperties:
         mode: Maker
-      operationId: GetFullAuditFiltered
+      operationId: GetFullAudit
       input:
         binding:
           filter: =Topic.FiltroAuditoria
           search: =If(Lower(Trim(Topic.BusquedaAuditoria)) = "ninguno", "", Trim(Topic.BusquedaAuditoria))
           limit: =100
-          offset: =0
       output:
         kind: SingleVariableOutputBinding
         variable: Topic.ResAuditoria
