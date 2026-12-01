@@ -2,12 +2,14 @@
   "swagger": "2.0",
   "info": {
     "title": "AI_Gateway_Gobernanza",
-    "description": "Gateway de Gobernanza de IA - 5 Endpoints Integrados",
-    "version": "2.3"
+    "description": "Gateway de gobernanza de IA con cuatro operaciones principales.",
+    "version": "3.0"
   },
   "host": "func-gobernanza-core-v-avfqdnedb2e2g5c2.eastus-01.azurewebsites.net",
   "basePath": "/api",
-  "schemes": ["https"],
+  "schemes": [
+    "https"
+  ],
   "securityDefinitions": {
     "function_key": {
       "type": "apiKey",
@@ -20,38 +22,47 @@
       "function_key": []
     }
   ],
-  "consumes": ["application/json"],
-  "produces": ["application/json"],
+  "produces": [
+    "application/json"
+  ],
   "paths": {
     "/evaluate-prompt": {
       "post": {
-        "summary": "Evaluar Prompt DLP",
+        "summary": "Evaluar prompt DLP/AUP",
         "operationId": "EvaluatePrompt",
         "parameters": [
           {
-            "name": "body",
-            "in": "body",
+            "name": "prompt",
+            "in": "query",
             "required": true,
-            "schema": {
-              "type": "object",
-              "properties": {
-                "prompt": { "type": "string" },
-                "userId": { "type": "string" }
-              },
-              "required": ["prompt"]
-            }
+            "type": "string"
+          },
+          {
+            "name": "userId",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "description": "Dato informativo; la autorización de gobernanza se comprueba con la identidad autenticada de App Service."
           }
         ],
         "responses": {
           "200": {
-            "description": "OK",
+            "description": "Dictamen DLP/AUP",
             "schema": {
               "type": "object",
               "properties": {
-                "status": { "type": "string" },
-                "riskLevel": { "type": "string" },
-                "message": { "type": "string" },
-                "respuestaEjecutiva": { "type": "string" }
+                "status": {
+                  "type": "string"
+                },
+                "riskLevel": {
+                  "type": "string"
+                },
+                "signature": {
+                  "type": "string"
+                },
+                "respuestaEjecutiva": {
+                  "type": "string"
+                }
               }
             }
           }
@@ -60,37 +71,49 @@
     },
     "/create-agent": {
       "post": {
-        "summary": "Aprobar y Desplegar Agente",
+        "summary": "Evaluar y desplegar agente aprobado",
         "operationId": "CreateAgent",
         "parameters": [
           {
-            "name": "body",
-            "in": "body",
+            "name": "solicitud",
+            "in": "query",
             "required": true,
-            "schema": {
-              "type": "object",
-              "properties": {
-                "solicitud": { "type": "string" },
-                "agentObjectId": { "type": "string" },
-                "recipientEmail": { "type": "string" },
-                "approvalToken": {
-                  "type": "string",
-                  "description": "Token firmado por el servicio de aprobación. Formato base64url(payload JSON).base64url(HMAC-SHA256 del primer segmento). El payload incluye action, targetId, detailsSha256, approvedBy, approvalId, issuedAt y expiresAt; para crear, action=deploy-agent, targetId=agentObjectId y detailsSha256=SHA-256(solicitud UTF-8); vigencia máxima 10 minutos."
-                }
-              },
-              "required": ["solicitud"]
-            }
+            "type": "string"
+          },
+          {
+            "name": "agentObjectId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "approvalToken",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "recipientEmail",
+            "in": "query",
+            "required": false,
+            "type": "string"
           }
         ],
         "responses": {
           "200": {
-            "description": "OK",
+            "description": "Resultado de evaluación o despliegue",
             "schema": {
               "type": "object",
               "properties": {
-                "status": { "type": "string" },
-                "estadoFinal": { "type": "string" },
-                "respuestaEjecutiva": { "type": "string" }
+                "status": {
+                  "type": "string"
+                },
+                "estadoFinal": {
+                  "type": "string"
+                },
+                "respuestaEjecutiva": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -103,135 +126,76 @@
         }
       }
     },
-    "/get-full-audit": {
-      "get": {
-        "summary": "Consultar resumen del inventario de agentes",
-        "description": "Devuelve un resumen del inventario unificado y las fuentes de datos. Para buscar o filtrar resultados, usa GetFullAuditFiltered.",
-        "operationId": "GetFullAuditGeneral",
-        "responses": {
-          "200": {
-            "description": "Resultado de auditoría global",
-            "schema": {
-              "type": "object",
-              "properties": {
-                "respuestaEjecutiva": { "type": "string" },
-                "estadoCobertura": { "type": "string" },
-                "coberturaPermisosAplicacion": { "type": "string" },
-                "tiempoRespuestaSegundos": { "type": "number" },
-                "totalFiltrados": { "type": "integer" },
-                "metricasAgentMap": { "type": "object" },
-                "fuentes": { "type": "object" }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "summary": "Buscar aplicativos, agentes de IA y recursos empresariales",
-        "description": "Busca en nombres, identificadores, App IDs, descripciones y plataformas del inventario de Entra ID, Microsoft 365 Agent 365 Package Management, Azure Resource Graph y Defender XDR. Agent 365 requiere licencia y CopilotPackages.Read.All; las conexiones de terceros deben estar configuradas y sincronizadas en el centro de administración. El filtro ia devuelve candidatos detectados por metadatos, no una certificación.",
-        "operationId": "GetFullAuditFiltered",
-        "parameters": [
-          {
-            "name": "body",
-            "in": "body",
-            "required": true,
-            "schema": {
-              "type": "object",
-              "properties": {
-                "filter": {
-                  "type": "string",
-                  "description": "all, ia, agentes, riesgo, aplicaciones, azure_ai, defender, no_administrados o sin_propietario",
-                  "enum": ["all", "ia", "agentes", "riesgo", "aplicaciones", "azure_ai", "defender", "no_administrados", "sin_propietario"],
-                  "default": "all"
-                },
-                "search": {
-                  "type": "string",
-                  "description": "Nombre, Object ID, App ID, descripción o plataforma; omitir para no buscar por texto",
-                  "default": ""
-                },
-                "limit": {
-                  "type": "integer",
-                  "description": "Máximo 500 resultados por página",
-                  "default": 100
-                },
-                "offset": {
-                  "type": "integer",
-                  "description": "Número de resultados a omitir para paginar",
-                  "default": 0
-                }
-              },
-              "required": ["filter"]
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "schema": {
-              "type": "object",
-              "properties": {
-                "respuestaEjecutiva": { "type": "string" },
-                "status": { "type": "string" },
-                "estadoCobertura": { "type": "string" },
-                "fuentes": { "type": "object" },
-                "metricasGlobales": { "type": "object" },
-                "coberturaPermisosAplicacion": { "type": "string" },
-                "tiempoRespuestaSegundos": { "type": "number" },
-                "totalFiltrados": { "type": "integer" },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "tieneMasResultados": { "type": "boolean" },
-                "agentes": { "type": "array", "items": { "type": "object" } }
-              }
-            }
-          }
-        }
-      }
-    },
     "/execute-remediation": {
       "post": {
-        "summary": "Ejecutar Remediación / Cuarentena SOC",
+        "summary": "Ejecutar cuarentena o eliminación aprobada",
         "operationId": "ExecuteRemediation",
         "parameters": [
           {
-            "name": "body",
-            "in": "body",
+            "name": "agentObjectId",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "description": "Object ID o App ID del agente; alias de botId."
+          },
+          {
+            "name": "botId",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "searchQuery",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "tipoAccion",
+            "in": "query",
             "required": true,
-            "schema": {
-              "type": "object",
-              "properties": {
-                "botId": { "type": "string" },
-                "searchQuery": { "type": "string" },
-                "tipoAccion": {
-                  "type": "string",
-                  "enum": ["SoftDelete", "HardDelete"],
-                  "default": "SoftDelete"
-                },
-                "confirmHardDelete": {
-                  "type": "boolean",
-                  "description": "Debe ser true para ejecutar HardDelete. Solo enviar tras confirmación explícita del usuario.",
-                  "default": false
-                },
-                "recipientEmail": { "type": "string" },
-                "approvalToken": {
-                  "type": "string",
-                  "description": "Obligatorio para toda remediación. Token HMAC firmado, limitado al targetId del service principal, action=quarantine-agent o hard-delete-agent y detailsSha256=SHA-256(tipoAccion en minúsculas)."
-                }
-              },
-              "description": "Proporciona botId o searchQuery y una aprobación firmada para la acción y el service principal resuelto. HardDelete también requiere confirmHardDelete=true.",
-              "required": ["approvalToken"]
-            }
+            "type": "string",
+            "enum": [
+              "SoftDelete",
+              "HardDelete"
+            ],
+            "default": "SoftDelete"
+          },
+          {
+            "name": "confirmHardDelete",
+            "in": "query",
+            "required": false,
+            "type": "boolean",
+            "default": false
+          },
+          {
+            "name": "approvalToken",
+            "in": "query",
+            "required": true,
+            "type": "string"
+          },
+          {
+            "name": "recipientEmail",
+            "in": "query",
+            "required": false,
+            "type": "string"
           }
         ],
         "responses": {
           "200": {
-            "description": "OK",
+            "description": "Resultado de remediación",
             "schema": {
               "type": "object",
               "properties": {
-                "status": { "type": "string" },
-                "message": { "type": "string" },
-                "respuestaEjecutiva": { "type": "string" }
+                "status": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "respuestaEjecutiva": {
+                  "type": "string"
+                }
               }
             }
           },
@@ -244,45 +208,70 @@
         }
       }
     },
-    "/send-notification": {
-      "post": {
-        "summary": "Enviar Notificación HTML (Auditoría, Creación o Remediación)",
-        "operationId": "SendNotification",
+    "/get-full-audit": {
+      "get": {
+        "summary": "Consultar inventario y auditoría empresarial",
+        "description": "Devuelve el inventario completo en una respuesta JSON. Los filtros de riesgo, propietario y administración ordenan o seleccionan el inventario; el límite no pagina ni trunca los resultados.",
+        "operationId": "GetFullAudit",
         "parameters": [
           {
-            "name": "body",
-            "in": "body",
-            "required": true,
-            "schema": {
-              "type": "object",
-              "properties": {
-                "recipientEmail": { "type": "string" },
-                "tipoReporte": {
-                  "type": "string",
-                  "enum": ["auditoria", "creacion", "remediacion"],
-                  "default": "auditoria"
-                },
-                "filter": {
-                  "type": "string",
-                  "enum": ["riesgo", "no_administrados", "sin_propietario", "all"],
-                  "default": "riesgo"
-                },
-                "search": { "type": "string" },
-                "detalleEvento": { "type": "string" }
-              },
-              "required": ["recipientEmail"]
-            }
+            "name": "filter",
+            "in": "query",
+            "required": false,
+            "type": "string",
+            "enum": [
+              "all",
+              "riesgo",
+              "no_administrados",
+              "sin_propietario"
+            ],
+            "default": "all"
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "type": "string"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "type": "integer",
+            "default": 100,
+            "description": "Compatibilidad con llamadas existentes; el resultado no se pagina ni se trunca."
           }
         ],
         "responses": {
           "200": {
-            "description": "OK",
+            "description": "Inventario, métricas y cobertura",
             "schema": {
               "type": "object",
               "properties": {
-                "status": { "type": "string" },
-                "message": { "type": "string" },
-                "respuestaEjecutiva": { "type": "string" }
+                "status": {
+                  "type": "string"
+                },
+                "respuestaEjecutiva": {
+                  "type": "string"
+                },
+                "estadoCobertura": {
+                  "type": "string"
+                },
+                "metricasAgentMap": {
+                  "type": "object"
+                },
+                "distribucionPorPlataforma": {
+                  "type": "object"
+                },
+                "totalFiltrados": {
+                  "type": "integer"
+                },
+                "agentes": {
+                  "type": "array",
+                  "items": {
+                    "type": "object"
+                  }
+                }
               }
             }
           }

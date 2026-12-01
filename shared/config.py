@@ -3,10 +3,7 @@ import os
 FUNCTION_APP_NAME = os.environ.get("FUNCTION_APP_NAME", "func-gobernanza-core-v")
 CORREO_REMITENTE_TI = os.environ.get("CORREO_REMITENTE_TI", "bcruzn@coem.co")
 CORREO_NOTIFICACIONES_TI = os.environ.get("CORREO_NOTIFICACIONES_TI", "infraestructura@coem.co")
-try:
-    UMBRAL_RIESGO_ALTO = int(os.environ.get("UMBRAL_RIESGO_ALTO", "70"))
-except ValueError:
-    UMBRAL_RIESGO_ALTO = 70
+UMBRAL_RIESGO_ALTO = 70
 
 TENANT_ID = os.environ.get("TENANT_ID") or os.environ.get("AZURE_TENANT_ID", "")
 CLIENT_ID = os.environ.get("CLIENT_ID") or os.environ.get("AZURE_CLIENT_ID", "")
@@ -17,6 +14,9 @@ ALLOWED_NOTIFICATION_DOMAINS = tuple(
     if domain.strip()
 )
 AGENT_APPROVAL_HMAC_SECRET = os.environ.get("AGENT_APPROVAL_HMAC_SECRET", "")
+TRUSTED_USER_AUTH_ENABLED = (
+    os.environ.get("TRUSTED_USER_AUTH_ENABLED", "").strip().lower() == "true"
+)
 AGENT_APPROVER_EMAILS = frozenset(
     email.strip().lower()
     for email in os.environ.get("AGENT_APPROVER_EMAILS", "").split(",")

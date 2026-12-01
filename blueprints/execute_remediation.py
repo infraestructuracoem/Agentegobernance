@@ -5,31 +5,41 @@ import requests
 import azure.functions as func
 from shared.config import CORREO_NOTIFICACIONES_TI
 from shared.graph_client import get_graph_token, create_concurrent_session
-from shared.notifier import enviar_correo_html, construir_html_evento
+from shared.notifier import enviar_acta_interna_segura
 from shared.agent_approval import validar_aprobacion_operacion
+from shared.request_data import read_request_fields
 
 bp_remediation = func.Blueprint()
 GUID_PATTERN = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 @bp_remediation.route(route="execute-remediation", auth_level=func.AuthLevel.FUNCTION, methods=["POST"])
 def execute_remediation(req: func.HttpRequest) -> func.HttpResponse:
-    try:
-        body = req.get_json()
-    except ValueError:
+    body, error = read_request_fields(
+        req,
+        (
+            "agentObjectId", "botId", "searchQuery", "tipoAccion", "confirmHardDelete",
+            "approvalToken", "recipientEmail",
+        ),
+    )
+    if error:
         return func.HttpResponse(
-            json.dumps({"status": "ERROR", "message": "Cuerpo JSON inválido."}, ensure_ascii=False),
+            json.dumps({"status": "ERROR", "message": error}, ensure_ascii=False),
             status_code=400,
             mimetype="application/json"
         )
 
-    if not isinstance(body, dict):
-        return func.HttpResponse(
-            json.dumps({"status": "ERROR", "message": "El cuerpo debe ser un objeto JSON."}, ensure_ascii=False),
-            status_code=400,
-            mimetype="application/json"
-        )
-
+    agent_object_id = str(body.get("agentObjectId", "")).strip()
     bot_id = str(body.get("botId", "")).strip()
+    if agent_object_id and bot_id and agent_object_id.casefold() != bot_id.casefold():
+        return func.HttpResponse(
+            json.dumps({
+                "status": "ERROR",
+                "message": "agentObjectId y botId deben identificar el mismo objeto.",
+            }, ensure_ascii=False),
+            status_code=400,
+            mimetype="application/json",
+        )
+    bot_id = bot_id or agent_object_id
     search_query = str(body.get("searchQuery", "")).strip()
     tipo_accion = str(body.get("tipoAccion", "SoftDelete")).strip()
     recipient_email = str(body.get("recipientEmail", CORREO_NOTIFICACIONES_TI)).strip()
@@ -44,7 +54,11 @@ def execute_remediation(req: func.HttpRequest) -> func.HttpResponse:
         )
 
     es_borrado_total = tipo_accion_normalizada == "harddelete"
-    if es_borrado_total and body.get("confirmHardDelete") is not True:
+    hard_delete_confirmed = (
+        body.get("confirmHardDelete") is True
+        or str(body.get("confirmHardDelete", "")).strip().lower() == "true"
+    )
+    if es_borrado_total and not hard_delete_confirmed:
         return func.HttpResponse(
             json.dumps({
                 "status": "ERROR",
@@ -258,7 +272,8 @@ def execute_remediation(req: func.HttpRequest) -> func.HttpResponse:
             mimetype="application/json"
         )
 
-    html_soc = construir_html_evento(
+    enviado, msg_correo = enviar_acta_interna_segura(
+        asunto=f"[REMEDIACIÓN SOC] Agente Intervenido: {sp_name}",
         titulo="REPORTE DE REMEDIACIÓN Y CONTENCIÓN SOC EN ENTRA ID",
         color_acento="#da3633",
         badge="REMEDIACIÓN SOC",
@@ -269,12 +284,8 @@ def execute_remediation(req: func.HttpRequest) -> func.HttpResponse:
             "Tipo de Operación": tipo_accion,
             "Permisos delegados revocados": delegated_revoked,
             "Permisos de aplicación revocados": application_revoked
-        }
-    )
-    enviado, msg_correo = enviar_correo_html(
-        asunto=f"[REMEDIACIÓN SOC] Agente Intervenido: {sp_name}",
-        cuerpo_html=html_soc,
-        destinatario=recipient_email
+        },
+        destinatario=recipient_email,
     )
 
     msg = (

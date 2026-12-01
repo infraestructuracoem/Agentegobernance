@@ -79,7 +79,9 @@ beginDialog:
           operationId: ExecuteRemediation
           input:
             binding:
-              botId: =Trim(Topic.IdentificadorAgente)
+              agentObjectId: =""
+              botId: =""
+              searchQuery: =Trim(Topic.IdentificadorAgente)
               tipoAccion: =Topic.TipoAccion
               confirmHardDelete: =Lower(Topic.TipoAccion) = "harddelete" And Lower(Topic.ConfirmarHardDelete) = "confirmar"
               approvalToken: =Trim(Topic.TokenRemediacion)
