@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -5,7 +6,9 @@ import json
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+import httpx
 
 from blueprints.evaluate_prompt import evaluate_prompt
 from blueprints.get_full_audit import (
@@ -582,58 +585,300 @@ class EnterpriseSourceTests(unittest.TestCase):
         self.assertEqual(17, item["eventosObservados"])
 
 
-class AuditEndpointTests(unittest.TestCase):
+class AuditEndpointTests(unittest.IsolatedAsyncioTestCase):
     class Request:
-        method = "POST"
-        params = {}
+        method = "GET"
+        params = {
+            "filter": "all",
+            "search": "agentes en riesgo",
+            "limit": "25",
+            "forceRefresh": "true",
+        }
 
-        def get_json(self):
-            return {
-                "filter": "riesgo",
-                "search": "assistant",
-                "limit": 25,
-            }
-
-    def test_returns_complete_filter_results_without_pagination(self):
-        response_body = {
-            "respuestaEjecutiva": "risk report",
-            "agentes": [
-                {"nombre": f"AI assistant {index}", "id": f"app-{index}"}
+    async def test_returns_filtered_count_and_limited_records(self):
+        response_data = {
+            "inventory": [
+                {
+                    "nombre": f"AI assistant {index}",
+                    "objectId": f"object-{index}",
+                    "appId": f"app-{index}",
+                    "plataforma": "Copilot Studio",
+                    "editor": "N/D",
+                    "puntuacionRiesgo": 80,
+                    "esAgenteIA": True,
+                    "sinPropietario": False,
+                    "propietariosVerificados": True,
+                    "noAdministrado": False,
+                    "fuentesInventario": ["servicePrincipals"],
+                }
                 for index in range(80)
             ],
-            "metricasGlobales": {
-                "totalAplicaciones": 10,
-                "totalAgentesRegistrados": 5,
-                "posiblesAgentesIA": 4,
-                "agentesEnRiesgo": 2,
-                "aplicacionesCloudObservadas": 0,
-                "recursosAzureIA": 0,
-            },
-            "fuentes": {
+            "sources": {
+                "servicePrincipals": {"estado": "COMPLETA", "registros": 80},
+                "azureResourceGraph": {"estado": "COMPLETA", "registros": 0},
+                "defenderXdr": {"estado": "COMPLETA", "registros": 0},
                 "appRoleAssignments": {"estado": "COMPLETA", "registros": 0},
             },
-            "estadoCobertura": "PARCIAL",
-            "metricasAgentMap": {"agentesEnRiesgo": 80},
-            "distribucionPorPlataforma": {"Entra ID": 80},
-            "totalInventario": 100,
-            "totalFiltrados": 80,
-            "tiempoRespuestaSegundos": 1.2,
+            "elapsed": 0.1,
+            "cacheHit": False,
         }
         with patch.object(
             audit_endpoint,
-            "ejecutar_inventario_concurrente",
-            return_value=response_body,
-        ) as inventory:
-            response = audit_endpoint.get_full_audit(self.Request())
+            "_get_cached_inventory",
+            new=AsyncMock(return_value=(response_data, None)),
+        ) as get_inventory:
+            response = await audit_endpoint.get_full_audit(self.Request())
 
-        inventory.assert_called_once_with(
-            filtro="riesgo", search_term="assistant", limit=25
-        )
+        get_inventory.assert_awaited_once_with(True)
         self.assertEqual(200, response.status_code)
         payload = json.loads(response.get_body())
-        self.assertEqual(80, payload["totalFiltrados"])
-        self.assertEqual(80, len(payload["agentes"]))
-        self.assertNotIn("tieneMasResultados", payload)
+        self.assertEqual(80, payload["totalEncontrados"])
+        self.assertEqual(25, len(payload["agentes"]))
+        self.assertEqual("COMPLETA", payload["metricas"]["coberturaFuentes"])
+
+    async def test_cached_inventory_is_reused_until_expiry(self):
+        original_cache = dict(audit_endpoint._UNIFIED_AUDIT_CACHE)
+        self.addCleanup(audit_endpoint._UNIFIED_AUDIT_CACHE.update, original_cache)
+        audit_endpoint._UNIFIED_AUDIT_CACHE.update({
+            "expires_at": 0.0,
+            "inventory": None,
+            "sources": {},
+        })
+        audit_data = {
+            "inventory": [],
+            "sources": {},
+            "elapsed": 0.05,
+        }
+        with patch.object(
+            audit_endpoint,
+            "_collect_unified_inventory",
+            new=AsyncMock(return_value=audit_data),
+        ) as collect:
+            first, first_error = await audit_endpoint._get_cached_inventory(False)
+            second, second_error = await audit_endpoint._get_cached_inventory(False)
+
+        self.assertIsNone(first_error)
+        self.assertIsNone(second_error)
+        self.assertFalse(first["cacheHit"])
+        self.assertTrue(second["cacheHit"])
+        collect.assert_awaited_once()
+
+
+class AsyncGraphRequestTests(unittest.IsolatedAsyncioTestCase):
+    async def test_access_token_is_cached_per_scope(self):
+        requests_seen = []
+
+        def handler(request):
+            requests_seen.append(request)
+            return httpx.Response(200, json={
+                "access_token": "async-test-token",
+                "expires_in": 3600,
+            })
+
+        original_cache = dict(audit_endpoint._TOKEN_CACHE)
+
+        def restore_token_cache():
+            audit_endpoint._TOKEN_CACHE.clear()
+            audit_endpoint._TOKEN_CACHE.update(original_cache)
+
+        self.addCleanup(restore_token_cache)
+        audit_endpoint._TOKEN_CACHE.clear()
+        async_client = httpx.AsyncClient
+        with patch.object(audit_endpoint, "TENANT_ID", "tenant-1"), patch.object(
+            audit_endpoint, "CLIENT_ID", "client-1"
+        ), patch.object(
+            audit_endpoint, "CLIENT_SECRET", "test-secret"
+        ), patch.object(
+            audit_endpoint.httpx,
+            "AsyncClient",
+            side_effect=lambda *args, **kwargs: async_client(
+                *args,
+                transport=httpx.MockTransport(handler),
+                **kwargs,
+            ),
+        ):
+            first = await audit_endpoint._get_access_token(
+                "https://graph.microsoft.com/.default"
+            )
+            second = await audit_endpoint._get_access_token(
+                "https://graph.microsoft.com/.default"
+            )
+
+        self.assertEqual("async-test-token", first)
+        self.assertEqual(first, second)
+        self.assertEqual(1, len(requests_seen))
+
+    async def test_fetch_all_pages_follows_graph_next_link(self):
+        requested_urls = []
+
+        def handler(request):
+            requested_urls.append(str(request.url))
+            if request.url.params.get("$skip") == "2":
+                return httpx.Response(200, json={"value": [{"id": "second"}]})
+            return httpx.Response(200, json={
+                "value": [{"id": "first"}],
+                "@odata.nextLink": (
+                    "https://graph.microsoft.com/v1.0/servicePrincipals?$skip=2"
+                ),
+            })
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            records, status = await audit_endpoint._fetch_all_pages(
+                client,
+                "https://graph.microsoft.com/v1.0/servicePrincipals?$top=999",
+                asyncio.Semaphore(2),
+            )
+
+        self.assertEqual(["first", "second"], [record["id"] for record in records])
+        self.assertEqual("COMPLETA", status["estado"])
+        self.assertEqual(2, len(requested_urls))
+
+    async def test_relationship_batch_collects_owners(self):
+        def handler(request):
+            request_body = json.loads(request.content)
+            return httpx.Response(200, json={
+                "responses": [{
+                    "id": item["id"],
+                    "status": 200,
+                    "body": {"value": [{"id": "owner-1"}]},
+                } for item in request_body["requests"]],
+            })
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            values, statuses = await audit_endpoint._fetch_batched_relationships(
+                client,
+                [("servicePrincipal:sp-1", "/servicePrincipals/sp-1/owners?$top=999")],
+                asyncio.Semaphore(2),
+            )
+
+        self.assertEqual("owner-1", values["servicePrincipal:sp-1"][0]["id"])
+        self.assertEqual("COMPLETA", statuses["servicePrincipal:sp-1"])
+
+    async def test_collect_unifies_graph_catalog_and_oauth_sources(self):
+        graph_app_id = audit_endpoint.GRAPH_APP_ID
+        graph_role_id = "graph-role-1"
+        graph_sp = {
+            "id": "graph-sp",
+            "appId": graph_app_id,
+            "appRoles": [{"id": graph_role_id, "value": "User.Read.All"}],
+        }
+        principal = {
+            "id": "sp-1",
+            "appId": "agent-app",
+            "displayName": "COEM Copilot Studio Agent",
+            "servicePrincipalType": "Application",
+            "appOwnerOrganizationId": "tenant-1",
+            "accountEnabled": True,
+            "publisherName": "Microsoft",
+            "verifiedPublisher": {"displayName": "Microsoft"},
+            "tags": [],
+        }
+        app_registration = {
+            "id": "app-object-1",
+            "appId": "agent-app",
+            "displayName": "COEM Copilot Studio Agent",
+            "tags": [],
+        }
+
+        def handler(request):
+            path = request.url.path
+            query_filter = request.url.params.get("$filter", "")
+            if path == "/v1.0/servicePrincipals" and graph_app_id in query_filter:
+                body = {"value": [graph_sp]}
+            elif path == "/v1.0/servicePrincipals":
+                body = {"value": [principal, graph_sp]}
+            elif path == "/v1.0/applications":
+                body = {"value": [app_registration]}
+            elif path == "/beta/copilot/admin/catalog/packages":
+                body = {"value": [{
+                    "id": "package-1",
+                    "appId": "agent-app",
+                    "displayName": "COEM Copilot Studio Agent",
+                    "platform": "Copilot Studio",
+                    "state": "Available",
+                }]}
+            elif path == "/beta/agentIdentities":
+                return httpx.Response(403, json={"error": "forbidden"})
+            elif path == "/v1.0/oauth2PermissionGrants":
+                body = {"value": [{
+                    "id": "grant-1",
+                    "clientId": "sp-1",
+                    "resourceId": "graph-sp",
+                    "consentType": "Principal",
+                    "principalId": "user-1",
+                    "scope": "User.Read.All",
+                }, {
+                    "id": "grant-2",
+                    "clientId": "sp-1",
+                    "resourceId": "other-resource",
+                    "consentType": "Principal",
+                    "principalId": "user-2",
+                    "scope": "Files.ReadWrite.All",
+                }]}
+            elif path == "/v1.0/security/runHuntingQuery":
+                body = {"results": []}
+            elif path == "/v1.0/$batch":
+                requests_body = json.loads(request.content)["requests"]
+                responses = []
+                for batch_request in requests_body:
+                    value = []
+                    if "appRoleAssignments" in batch_request["url"]:
+                        value = [{
+                            "id": "assignment-1",
+                            "resourceId": "graph-sp",
+                            "appRoleId": graph_role_id,
+                        }]
+                    responses.append({
+                        "id": batch_request["id"],
+                        "status": 200,
+                        "body": {"value": value},
+                    })
+                body = {"responses": responses}
+            else:
+                raise AssertionError(f"Unexpected URL: {request.url}")
+            return httpx.Response(200, json=body)
+
+        async_client = httpx.AsyncClient
+        with patch.object(audit_endpoint, "_get_access_token", new=AsyncMock(return_value="token")), patch.object(
+            audit_endpoint,
+            "AZURE_SUBSCRIPTION_IDS",
+            (),
+        ), patch.object(
+            audit_endpoint,
+            "AZURE_MANAGEMENT_GROUP_IDS",
+            (),
+        ), patch.object(
+            audit_endpoint,
+            "_cargar_snapshot_defender",
+            return_value={},
+        ), patch.object(
+            audit_module,
+            "TENANT_ID",
+            "tenant-1",
+        ), patch.object(
+            audit_endpoint.httpx,
+            "AsyncClient",
+            side_effect=lambda *args, **kwargs: async_client(
+                *args,
+                transport=httpx.MockTransport(handler),
+                **kwargs,
+            ),
+        ):
+            result = await audit_endpoint._collect_unified_inventory()
+
+        self.assertEqual(1, len(result["inventory"]))
+        item = result["inventory"][0]
+        self.assertEqual("Copilot Studio", item["plataforma"])
+        self.assertTrue(item["esAgenteIA"])
+        self.assertEqual("Sí", item["accesoGraphApi"])
+        self.assertEqual("Mixto", item["tipoPermiso"])
+        self.assertEqual("Administrador", item["tipoConsentimiento"])
+        self.assertIn("Files.ReadWrite.All", item["permisos"])
+        self.assertTrue(item["sinPropietario"])
+        self.assertEqual(
+            {"servicePrincipals", "applications", "catalog"},
+            set(item["fuentesInventario"]),
+        )
 
 
 class FunctionSurfaceTests(unittest.TestCase):
@@ -677,6 +922,13 @@ class FunctionSurfaceTests(unittest.TestCase):
             if isinstance(operation, dict)
             for parameter in operation.get("parameters", [])
         ))
+        audit_operation = paths["/get-full-audit"]["get"]
+        audit_parameters = {
+            parameter["name"]: parameter
+            for parameter in audit_operation["parameters"]
+        }
+        self.assertIn("forceRefresh", audit_parameters)
+        self.assertIn("agentes_ia", audit_parameters["filter"]["enum"])
 
     def test_function_app_registers_exactly_four_http_routes(self):
         import function_app

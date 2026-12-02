@@ -41,13 +41,16 @@ beginDialog:
           - kind: MessageBack
             title: Sin propietario
             text: sin_propietario
+          - kind: MessageBack
+            title: Solo agentes de IA
+            text: agentes_ia
       entity: StringPrebuiltEntity
 
     - kind: Question
       id: pedir_busqueda_auditoria
       alwaysPrompt: true
       variable: Topic.BusquedaAuditoria
-      prompt: "Escribe el nombre, ID de objeto, App ID o descripción. Para listar sin búsqueda, escribe 'ninguno':"
+      prompt: "Escribe el nombre, Object ID, App ID, plataforma o editor. Para listar sin búsqueda, escribe 'ninguno':"
       entity: StringPrebuiltEntity
 
     - kind: InvokeConnectorAction
@@ -61,6 +64,7 @@ beginDialog:
           filter: =Topic.FiltroAuditoria
           search: =If(Lower(Trim(Topic.BusquedaAuditoria)) = "ninguno", "", Trim(Topic.BusquedaAuditoria))
           limit: =100
+          forceRefresh: =false
       output:
         kind: SingleVariableOutputBinding
         variable: Topic.ResAuditoria

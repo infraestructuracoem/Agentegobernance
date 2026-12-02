@@ -211,7 +211,7 @@
     "/get-full-audit": {
       "get": {
         "summary": "Consultar inventario y auditoría empresarial",
-        "description": "Devuelve el inventario completo en una respuesta JSON. Los filtros de riesgo, propietario y administración ordenan o seleccionan el inventario; el límite no pagina ni trunca los resultados.",
+        "description": "Consulta el inventario reconciliado de Entra, Agent 365, identidades de agente y recursos configurados. El inventario se cachea 600 segundos; las búsquedas posteriores filtran en memoria. totalEncontrados conserva el total filtrado aunque agentes se limite.",
         "operationId": "GetFullAudit",
         "parameters": [
           {
@@ -223,7 +223,8 @@
               "all",
               "riesgo",
               "no_administrados",
-              "sin_propietario"
+              "sin_propietario",
+              "agentes_ia"
             ],
             "default": "all"
           },
@@ -239,7 +240,17 @@
             "required": false,
             "type": "integer",
             "default": 100,
-            "description": "Compatibilidad con llamadas existentes; el resultado no se pagina ni se trunca."
+            "minimum": 1,
+            "maximum": 500,
+            "description": "Cantidad máxima de registros incluidos en agentes; totalEncontrados informa todas las coincidencias."
+          },
+          {
+            "name": "forceRefresh",
+            "in": "query",
+            "required": false,
+            "type": "boolean",
+            "default": false,
+            "description": "Fuerza la actualización del inventario ignorando la caché en memoria."
           }
         ],
         "responses": {
@@ -257,6 +268,38 @@
                 "estadoCobertura": {
                   "type": "string"
                 },
+                "metricas": {
+                  "type": "object",
+                  "properties": {
+                    "totalInventarioUnificado": {
+                      "type": "integer"
+                    },
+                    "identidadesAgentesEntra": {
+                      "type": "integer"
+                    },
+                    "aplicacionesOAuthDefender": {
+                      "type": "integer"
+                    },
+                    "agentesAgent365": {
+                      "type": "integer"
+                    },
+                    "agentesSinPropietario": {
+                      "type": "integer"
+                    },
+                    "agentesEnRiesgo": {
+                      "type": "integer"
+                    },
+                    "umbralRiesgo": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "distribucionPlataforma": {
+                  "type": "object"
+                },
+                "totalEncontrados": {
+                  "type": "integer"
+                },
                 "metricasAgentMap": {
                   "type": "object"
                 },
@@ -269,7 +312,70 @@
                 "agentes": {
                   "type": "array",
                   "items": {
-                    "type": "object"
+                    "type": "object",
+                    "properties": {
+                      "nombre": {
+                        "type": "string"
+                      },
+                      "objectId": {
+                        "type": "string"
+                      },
+                      "appId": {
+                        "type": "string"
+                      },
+                      "creadoEl": {
+                        "type": "string"
+                      },
+                      "estado": {
+                        "type": "string"
+                      },
+                      "plataforma": {
+                        "type": "string"
+                      },
+                      "esAgenteIA": {
+                        "type": "boolean"
+                      },
+                      "sinPropietario": {
+                        "type": "boolean"
+                      },
+                      "accesoGraphApi": {
+                        "type": "string",
+                        "enum": [
+                          "Sí",
+                          "No"
+                        ]
+                      },
+                      "tipoPermiso": {
+                        "type": "string",
+                        "enum": [
+                          "Delegado",
+                          "Aplicación",
+                          "Mixto",
+                          "Ninguno"
+                        ]
+                      },
+                      "origen": {
+                        "type": "string",
+                        "enum": [
+                          "Interno",
+                          "Externo"
+                        ]
+                      },
+                      "tipoConsentimiento": {
+                        "type": "string"
+                      },
+                      "editor": {
+                        "type": "string"
+                      },
+                      "usadoPorAgentesIA": {
+                        "type": "string"
+                      },
+                      "puntuacionRiesgo": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100
+                      }
+                    }
                   }
                 }
               }

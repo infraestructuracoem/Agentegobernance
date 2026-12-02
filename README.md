@@ -9,13 +9,23 @@ ruta de notificación ni un tema manual de correo en Copilot Studio. Los errores
 de generación o envío de esas actas se registran y no bloquean la operación
 principal.
 
-`GetFullAudit` consulta en paralelo el catálogo beta de agentes, service
-principals de tipo `Application`, registros de aplicaciones y concesiones
-OAuth2 de Microsoft Graph. Sigue todos los enlaces `@odata.nextLink`, agrupa
-las asignaciones de permisos de aplicación y propietarios mediante `$batch`, y
-consolida los registros Entra/catalogo por `appId`. La respuesta devuelve el
-resultado completo de cada filtro en un único JSON; `limit` se acepta por
-compatibilidad y no trunca ni pagina el inventario.
+`GetFullAudit` usa `httpx.AsyncClient` y `asyncio.gather` para consultar en
+paralelo el catálogo beta de agentes, identidades beta, service principals,
+registros de aplicaciones, concesiones OAuth2, Defender Advanced Hunting y
+Azure Resource Graph cuando están configurados. Sigue los enlaces
+`@odata.nextLink`, consulta asignaciones de aplicaciones y propietarios con
+Graph `$batch`, y reconcilia registros por `appId`, Object ID o nombre
+normalizado. El caché de inventario vive 600 segundos por instancia de la
+Function App; `forceRefresh=true` lo invalida. Las búsquedas y filtros
+posteriores se resuelven desde memoria. `limit` (1–500) limita la lista
+`agentes`; `totalEncontrados` conserva la cantidad total de coincidencias.
+
+Los filtros son `all`, `riesgo`, `sin_propietario`, `agentes_ia` y
+`no_administrados`. La respuesta añade `metricas` y `distribucionPlataforma`, y
+mantiene los campos previos para compatibilidad con Copilot Studio. La latencia
+de consultas en frío depende de paginación, carga y throttling de Microsoft
+Graph; no puede garantizarse un tiempo fijo menor a 12 segundos. El caché reduce
+consultas posteriores, pero el tiempo de respuesta también depende de Azure.
 
 El acceso a Microsoft Graph se marca como activo únicamente cuando la concesión
 OAuth2 o la asignación de rol de aplicación tiene como recurso el service
@@ -47,6 +57,11 @@ Configura estos valores como *Application Settings* de Azure Function App o desd
 - `AGENT_APPROVER_EMAILS`: lista separada por comas de correos autorizados para aprobar operaciones.
 - `ALLOWED_NOTIFICATION_DOMAINS`: lista separada por comas de dominios exactos autorizados para correo. Por defecto: `coem.co`; no se permiten subdominios automáticamente.
 
+`httpx` está fijado en `requirements.txt` para las llamadas asíncronas de
+auditoría. Los endpoints beta `agentIdentities` y Copilot Package Management
+pueden responder 403/404 según licencias y permisos; esas fuentes se notifican
+como parciales y no impiden consultar el resto del inventario.
+
 Los despliegues y remediaciones requieren un token emitido por un servicio de aprobación confiable. El token tiene el formato `base64url(payload JSON).base64url(HMAC-SHA256 del primer segmento)` y el payload JSON compacto debe incluir:
 
 ```json
@@ -73,7 +88,7 @@ Valores de `action` y `details` que se firman:
 
 `detailsSha256` es el hash hexadecimal SHA-256 de `details.encode("utf-8")`. El repositorio no genera tokens: el servicio firmante debe mantener el secreto y validar la identidad y aprobación antes de emitirlos.
 
-La auditoría unificada inventaría aplicaciones registradas y service principals de Entra ID, agentes del catálogo beta de Microsoft 365 Copilot Package Management, permisos delegados y de aplicación; además puede buscar recursos de Azure AI mediante Azure Resource Graph y aplicaciones cloud observadas en `CloudAppEvents` mediante Microsoft Defender XDR Advanced Hunting (ventana máxima de 30 días). Azure cubre tipos concretos de Cognitive Services/Azure OpenAI, proyectos de AI Foundry, Machine Learning y Azure Bot Service. Los indicadores de IA se basan en nombres, descripciones y tipo de recurso: son candidatos, no una certificación. Los filtros soportados son `all`, `riesgo`, `no_administrados` y `sin_propietario`; la búsqueda acepta nombre, ID, App ID o descripción. Las frases genéricas como "agentes en riesgo" se convierten al filtro correspondiente. `limit` se acepta por compatibilidad, pero el resultado completo se devuelve en una sola respuesta y no se pagina ni trunca.
+La auditoría unificada inventaría aplicaciones registradas y service principals de Entra ID, agentes del catálogo beta de Microsoft 365 Copilot Package Management, permisos delegados y de aplicación; además puede buscar recursos de Azure AI mediante Azure Resource Graph y aplicaciones cloud observadas en `CloudAppEvents` mediante Microsoft Defender XDR Advanced Hunting (ventana máxima de 30 días). Azure cubre tipos concretos de Cognitive Services/Azure OpenAI, proyectos de AI Foundry, Machine Learning y Azure Bot Service. Los indicadores de IA se basan en nombres, descripciones y tipo de recurso: son candidatos, no una certificación. Los filtros soportados son `all`, `riesgo`, `sin_propietario`, `agentes_ia` y `no_administrados`; la búsqueda acepta coincidencias parciales en nombre, Object ID, App ID, plataforma y editor. Las frases genéricas como "agentes en riesgo" se convierten al filtro correspondiente. `limit` (1–500) limita la lista devuelta; `totalEncontrados` informa el total de coincidencias aunque exceda ese límite.
 
 El catálogo beta de Package Management requiere una licencia de Microsoft Agent 365 y el permiso de aplicación Microsoft Graph `CopilotPackages.Read.All`. Si no está disponible, el resto del inventario se devuelve con cobertura parcial. Para incorporar agentes de terceros, el administrador debe configurar y sincronizar las plataformas compatibles en Microsoft 365 Admin Center > Agents > Connected platforms; la sincronización es manual. Entre las plataformas documentadas están Amazon Bedrock, Google Vertex AI, Salesforce Agentforce, Databricks Genie y Anthropic Claude Managed Agents. El catálogo no devuelve conectores de Power Platform.
 
