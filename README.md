@@ -58,9 +58,12 @@ Configura estos valores como *Application Settings* de Azure Function App o desd
 - `ALLOWED_NOTIFICATION_DOMAINS`: lista separada por comas de dominios exactos autorizados para correo. Por defecto: `coem.co`; no se permiten subdominios automáticamente.
 
 `httpx` está fijado en `requirements.txt` para las llamadas asíncronas de
-auditoría. Los endpoints beta `agentIdentities` y Copilot Package Management
-pueden responder 403/404 según licencias y permisos; esas fuentes se notifican
-como parciales y no impiden consultar el resto del inventario.
+auditoría. Las identidades Agent ID se consultan mediante
+`/beta/servicePrincipals/microsoft.graph.agentIdentity`; ante HTTP 400/404 se
+usa como alternativa el filtro `servicePrincipalType eq 'AgentIdentity'`.
+Agent 365 Package Management puede responder HTTP 403 cuando la identidad de
+aplicación no tiene acceso: el catálogo se marca parcial, pero las fuentes de
+Entra ID siguen disponibles.
 
 Los despliegues y remediaciones requieren un token emitido por un servicio de aprobación confiable. El token tiene el formato `base64url(payload JSON).base64url(HMAC-SHA256 del primer segmento)` y el payload JSON compacto debe incluir:
 
@@ -88,7 +91,7 @@ Valores de `action` y `details` que se firman:
 
 `detailsSha256` es el hash hexadecimal SHA-256 de `details.encode("utf-8")`. El repositorio no genera tokens: el servicio firmante debe mantener el secreto y validar la identidad y aprobación antes de emitirlos.
 
-La auditoría unificada inventaría aplicaciones registradas y service principals de Entra ID, agentes del catálogo beta de Microsoft 365 Copilot Package Management, permisos delegados y de aplicación; además puede buscar recursos de Azure AI mediante Azure Resource Graph y aplicaciones cloud observadas en `CloudAppEvents` mediante Microsoft Defender XDR Advanced Hunting (ventana máxima de 30 días). Azure cubre tipos concretos de Cognitive Services/Azure OpenAI, proyectos de AI Foundry, Machine Learning y Azure Bot Service. Los indicadores de IA se basan en nombres, descripciones y tipo de recurso: son candidatos, no una certificación. Los filtros soportados son `all`, `riesgo`, `sin_propietario`, `agentes_ia` y `no_administrados`; la búsqueda acepta coincidencias parciales en nombre, Object ID, App ID, plataforma y editor. Las frases genéricas como "agentes en riesgo" se convierten al filtro correspondiente. `limit` (1–500) limita la lista devuelta; `totalEncontrados` informa el total de coincidencias aunque exceda ese límite.
+La auditoría unificada inventaría aplicaciones registradas y service principals de Entra ID, identidades AgentIdentity, agentes del catálogo beta de Microsoft 365 Copilot Package Management, permisos delegados y de aplicación; además puede buscar recursos de Azure AI mediante Azure Resource Graph y aplicaciones cloud observadas en `CloudAppEvents` mediante Microsoft Defender XDR Advanced Hunting (ventana máxima de 30 días). Azure cubre tipos concretos de Cognitive Services/Azure OpenAI, proyectos de AI Foundry, Machine Learning y Azure Bot Service. Los indicadores de IA se basan en nombres, descripciones y tipo de recurso: son candidatos, no una certificación. Los filtros soportados son `all`, `riesgo`, `sin_propietario`, `agentes_ia` y `no_administrados`; la búsqueda puntúa tokens en nombre, notas y plataforma, y prioriza una coincidencia exacta de UUID en Object ID, App ID, Bot ID o Environment ID. Si la identidad no está en la caché, se consulta directamente en Graph. Una búsqueda puntual devuelve una ficha de gobernanza con estado, fecha, propietarios, permisos y riesgo. `limit` (1–500) limita la lista devuelta; `totalEncontrados` informa el total de coincidencias aunque exceda ese límite.
 
 El catálogo beta de Package Management requiere una licencia de Microsoft Agent 365 y el permiso de aplicación Microsoft Graph `CopilotPackages.Read.All`. Si no está disponible, el resto del inventario se devuelve con cobertura parcial. Para incorporar agentes de terceros, el administrador debe configurar y sincronizar las plataformas compatibles en Microsoft 365 Admin Center > Agents > Connected platforms; la sincronización es manual. Entre las plataformas documentadas están Amazon Bedrock, Google Vertex AI, Salesforce Agentforce, Databricks Genie y Anthropic Claude Managed Agents. El catálogo no devuelve conectores de Power Platform.
 
