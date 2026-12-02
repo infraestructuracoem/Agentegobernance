@@ -1,9 +1,10 @@
 import asyncio
 import json
 import logging
+import re
 import time
 from collections import defaultdict
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import azure.functions as func
 import httpx
@@ -60,6 +61,10 @@ GRAPH_APP_IDENTITY_URL = (
     f"{GRAPH_ROOT}/v1.0/servicePrincipals"
     f"?$filter=appId eq '{GRAPH_APP_ID}'&$select=id,appId,appRoles"
 )
+DIRECT_AGENT_SELECT = (
+    "id,appId,displayName,servicePrincipalType,accountEnabled,"
+    "createdDateTime,notes,tags"
+)
 SERVICE_PRINCIPALS_URL = (
     f"{GRAPH_ROOT}/v1.0/servicePrincipals"
     "?$filter=servicePrincipalType eq 'Application'&$top=999"
@@ -73,7 +78,19 @@ APPLICATIONS_URL = (
     "verifiedPublisher,description,signInAudience"
 )
 CATALOG_URL = f"{GRAPH_ROOT}/beta/copilot/admin/catalog/packages?$top=999"
-AGENT_IDENTITIES_URL = f"{GRAPH_ROOT}/beta/agentIdentities?$top=999"
+AGENT_IDENTITY_SELECT = (
+    "id,appId,displayName,servicePrincipalType,accountEnabled,"
+    "createdDateTime,notes,tags"
+)
+AGENT_IDENTITIES_URL = (
+    f"{GRAPH_ROOT}/beta/servicePrincipals/microsoft.graph.agentIdentity"
+    f"?$top=999&$select={AGENT_IDENTITY_SELECT}"
+)
+AGENT_IDENTITIES_FILTER_URL = (
+    f"{GRAPH_ROOT}/beta/servicePrincipals?"
+    "$filter=servicePrincipalType%20eq%20%27AgentIdentity%27"
+    f"&$count=true&$top=999&$select={AGENT_IDENTITY_SELECT}"
+)
 GRANTS_URL = (
     f"{GRAPH_ROOT}/v1.0/oauth2PermissionGrants?$top=999"
     "&$select=id,clientId,resourceId,consentType,principalId,scope"
@@ -87,6 +104,15 @@ MAX_CONCURRENT_REQUESTS = 10
 DEFAULT_RESULT_LIMIT = 100
 MAX_RESULT_LIMIT = 500
 REQUEST_TIMEOUT = httpx.Timeout(8.0, connect=3.0)
+UUID_PATTERN = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+SEARCH_STOP_WORDS = {
+    "a", "al", "and", "con", "de", "del", "el", "en", "for", "la",
+    "las", "los", "of", "para", "por", "the", "un", "una", "y",
+    "agent", "agents", "agente", "agentes", "microsoft",
+}
 logger = logging.getLogger(__name__)
 
 _TOKEN_CACHE: dict[str, dict[str, float | str]] = {}
@@ -208,12 +234,14 @@ async def _fetch_all_pages(
     initial_url: str,
     semaphore: asyncio.Semaphore,
     optional: bool = False,
+    fallback_url: str = "",
 ) -> tuple[list[dict], dict[str, object]]:
     records: list[dict] = []
     current_url = initial_url
     seen_urls: set[str] = set()
     detail = ""
     complete = True
+    first_request = True
     while current_url:
         try:
             safe_url = _safe_graph_url(current_url)
@@ -224,6 +252,16 @@ async def _fetch_all_pages(
             seen_urls.add(safe_url)
             response = await _request(client, "get", safe_url, semaphore)
             if response.status_code != 200:
+                if (
+                    first_request
+                    and fallback_url
+                    and response.status_code in {400, 404}
+                ):
+                    current_url = fallback_url
+                    fallback_url = ""
+                    first_request = False
+                    detail = "Se usó la consulta alternativa de AgentIdentity."
+                    continue
                 complete = False
                 if optional and response.status_code in {403, 404}:
                     detail = (
@@ -233,6 +271,7 @@ async def _fetch_all_pages(
                 else:
                     detail = f"Microsoft Graph respondió HTTP {response.status_code}."
                 break
+            first_request = False
             data = response.json()
             values = data.get("value", [])
             if not isinstance(values, list):
@@ -251,6 +290,19 @@ async def _fetch_all_pages(
         "PARCIAL" if records or optional else "ERROR"
     )
     return records, _source_status(state, len(records), detail)
+
+
+async def fetch_agent_identities(
+    client: httpx.AsyncClient,
+    semaphore: asyncio.Semaphore,
+) -> tuple[list[dict], dict[str, object]]:
+    return await _fetch_all_pages(
+        client,
+        AGENT_IDENTITIES_URL,
+        semaphore,
+        optional=True,
+        fallback_url=AGENT_IDENTITIES_FILTER_URL,
+    )
 
 
 async def _fetch_batched_relationships(
@@ -374,6 +426,27 @@ def _record_name(item: dict) -> str:
     ).strip()
 
 
+def _extract_agent_identity_metadata(notes: str) -> tuple[str, str]:
+    environment_match = re.search(
+        r"Power Platform Environment:\s*['\"]?("
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+        notes,
+        re.IGNORECASE,
+    )
+    bot_match = re.search(
+        r"Bot Id:\s*['\"]?("
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+        notes,
+        re.IGNORECASE,
+    )
+    return (
+        environment_match.group(1) if environment_match else "",
+        bot_match.group(1) if bot_match else "",
+    )
+
+
 def _merge_records(
     sources: dict[str, list[dict]],
 ) -> list[dict]:
@@ -421,7 +494,10 @@ def _merge_records(
                     "accountEnabled": None,
                     "servicePrincipalType": "",
                     "descripcion": "",
+                    "environmentId": "",
+                    "botId": "",
                     "tags": [],
+                    "_searchNotes": "",
                     "_inlineOwnerIds": set(),
                     "_inlineOwnersKnown": False,
                     "sourceIds": set(),
@@ -462,6 +538,14 @@ def _merge_records(
             )
             if description and not record["descripcion"]:
                 record["descripcion"] = str(description)
+            notes = str(raw.get("notes") or "").strip()
+            if notes:
+                record["_searchNotes"] = notes
+                environment_id, bot_id = _extract_agent_identity_metadata(notes)
+                if environment_id:
+                    record["environmentId"] = environment_id
+                if bot_id:
+                    record["botId"] = bot_id
             record["tags"] = list(dict.fromkeys(
                 record["tags"] + _clean_tags(raw.get("tags"))
             ))
@@ -609,13 +693,15 @@ def _build_relationship_queries(
         if principal_id:
             owner_queries.append((
                 f"servicePrincipal:{principal_id.lower()}",
-                f"/servicePrincipals/{principal_id}/owners?$top=999&$select=id",
+                f"/servicePrincipals/{principal_id}/owners?$top=999"
+                "&$select=id,displayName,userPrincipalName",
             ))
         application_id = str(record.get("applicationObjectId") or "").strip()
         if application_id:
             owner_queries.append((
                 f"application:{application_id.lower()}",
-                f"/applications/{application_id}/owners?$top=999&$select=id",
+                f"/applications/{application_id}/owners?$top=999"
+                "&$select=id,displayName,userPrincipalName",
             ))
     return application_role_queries, owner_queries
 
@@ -771,20 +857,16 @@ async def _collect_unified_inventory() -> dict[str, object]:
             "oauth2PermissionGrants",
             "graphResource",
         )
-        source_urls = (
-            SERVICE_PRINCIPALS_URL,
-            CATALOG_URL,
-            AGENT_IDENTITIES_URL,
-            APPLICATIONS_URL,
-            GRANTS_URL,
-            GRAPH_APP_IDENTITY_URL,
+        source_tasks = (
+            _fetch_all_pages(client, SERVICE_PRINCIPALS_URL, semaphore),
+            _fetch_all_pages(client, CATALOG_URL, semaphore, optional=True),
+            fetch_agent_identities(client, semaphore),
+            _fetch_all_pages(client, APPLICATIONS_URL, semaphore),
+            _fetch_all_pages(client, GRANTS_URL, semaphore),
+            _fetch_all_pages(client, GRAPH_APP_IDENTITY_URL, semaphore),
         )
-        source_optional = (False, True, True, False, False, False)
         initial_results = await asyncio.gather(
-            *(
-                _fetch_all_pages(client, url, semaphore, optional)
-                for url, optional in zip(source_urls, source_optional)
-            ),
+            *source_tasks,
             _fetch_defender_observations(client, semaphore),
             _fetch_azure_resources(client, semaphore),
             return_exceptions=True,
@@ -887,13 +969,16 @@ async def _collect_unified_inventory() -> dict[str, object]:
                 for grant in delegated
                 for scope in str(grant.get("scope", "")).split()
             }
-            graph_roles = {
-                graph_app_roles.get(str(assignment.get("appRoleId", "")).lower(), "")
-                for assignment in graph_application_grants
+            application_permissions = {
+                graph_app_roles.get(
+                    str(assignment.get("appRoleId", "")).lower(),
+                    f"AppRole:{assignment.get('appRoleId', '')}",
+                )
+                for assignment in application_grants
+                if assignment.get("appRoleId")
             }
             permissions = sorted(
-                permission
-                for permission in delegated_scopes | graph_roles
+                permission for permission in delegated_scopes | application_permissions
                 if permission
             )
             consent_types = {
@@ -940,6 +1025,15 @@ async def _collect_unified_inventory() -> dict[str, object]:
                 for owner in owner_values
                 if isinstance(owner, dict) and owner.get("id")
             }
+            owners_by_id = {
+                str(owner.get("id", "")).lower(): {
+                    "id": str(owner.get("id", "")),
+                    "displayName": str(owner.get("displayName") or ""),
+                    "userPrincipalName": str(owner.get("userPrincipalName") or ""),
+                }
+                for owner in owner_values
+                if isinstance(owner, dict) and owner.get("id")
+            }
             sin_propietario = bool(
                 record.get("esAgenteIA")
                 and owners_verified
@@ -947,6 +1041,15 @@ async def _collect_unified_inventory() -> dict[str, object]:
             )
             record["sinPropietario"] = sin_propietario
             record["propietariosVerificados"] = owners_verified
+            record["propietarios"] = sorted(
+                owners_by_id.values(),
+                key=lambda owner: (
+                    normalizar_texto(owner["displayName"]),
+                    owner["id"].lower(),
+                ),
+            )
+            record["permisosDelegados"] = sorted(delegated_scopes)
+            record["permisosAplicacion"] = sorted(application_permissions)
             record["usuariosConsentidos"] = len(user_ids)
             record["tipoConsentimiento"] = consent
             record["accesoGraphApi"] = (
@@ -1100,6 +1203,299 @@ async def _collect_unified_inventory() -> dict[str, object]:
     }
 
 
+async def fetch_single_agent_by_id(identifier: str) -> dict | None:
+    if not UUID_PATTERN.fullmatch(str(identifier or "").strip()):
+        return None
+    requested_id = identifier.lower()
+    token = await _get_access_token("https://graph.microsoft.com/.default")
+    if not token:
+        return None
+
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "ConsistencyLevel": "eventual",
+    }
+    semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
+    owner_params = urlencode({
+        "$select": "id,displayName,userPrincipalName",
+        "$top": "999",
+    })
+    role_params = urlencode({"$top": "999"})
+    app_filter_params = urlencode({
+        "$filter": f"appId eq '{requested_id}'",
+        "$top": "2",
+        "$select": DIRECT_AGENT_SELECT,
+    })
+    app_filter_url = (
+        f"{GRAPH_ROOT}/beta/servicePrincipals?{app_filter_params}"
+    )
+    graph_url = GRAPH_APP_IDENTITY_URL
+
+    async with httpx.AsyncClient(
+        headers=headers,
+        timeout=REQUEST_TIMEOUT,
+        follow_redirects=False,
+    ) as client:
+        async def fetch_principal() -> tuple[dict | None, dict[str, object]]:
+            direct_url = (
+                f"{GRAPH_ROOT}/beta/servicePrincipals/{requested_id}"
+                f"?$select={DIRECT_AGENT_SELECT}"
+            )
+            response = await _request(client, "get", direct_url, semaphore)
+            if response.status_code == 200:
+                body = response.json()
+                if isinstance(body, dict) and body.get("id"):
+                    return body, _source_status("COMPLETA", 1)
+            elif response.status_code == 404:
+                candidates, status = await _fetch_all_pages(
+                    client,
+                    app_filter_url,
+                    semaphore,
+                    optional=True,
+                )
+                principal = next(
+                    (
+                        item for item in candidates
+                        if str(item.get("appId", "")).lower() == requested_id
+                    ),
+                    candidates[0] if candidates else None,
+                )
+                return principal, status
+
+            return None, _source_status(
+                "PARCIAL",
+                detail=f"Lookup de Service Principal respondió HTTP {response.status_code}.",
+            )
+
+        async def fetch_relationships(principal_id: str):
+            owners_url = (
+                f"{GRAPH_ROOT}/v1.0/servicePrincipals/{principal_id}/owners?"
+                f"{owner_params}"
+            )
+            roles_url = (
+                f"{GRAPH_ROOT}/v1.0/servicePrincipals/{principal_id}/appRoleAssignments?"
+                f"{role_params}"
+            )
+            grants_url = (
+                f"{GRAPH_ROOT}/v1.0/oauth2PermissionGrants?"
+                + urlencode({
+                    "$filter": f"clientId eq '{principal_id}'",
+                    "$top": "999",
+                    "$select": "id,clientId,resourceId,consentType,principalId,scope",
+                })
+            )
+            return await asyncio.gather(
+                _fetch_all_pages(client, owners_url, semaphore, optional=True),
+                _fetch_all_pages(client, roles_url, semaphore, optional=True),
+                _fetch_all_pages(client, grants_url, semaphore, optional=True),
+                return_exceptions=True,
+            )
+
+        initial_results = await asyncio.gather(
+            fetch_principal(),
+            fetch_relationships(requested_id),
+            _fetch_all_pages(client, graph_url, semaphore, optional=True),
+            return_exceptions=True,
+        )
+        for result in initial_results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+        principal_result = initial_results[0]
+        if isinstance(principal_result, Exception):
+            logger.warning("Direct AgentIdentity lookup failed: %s", principal_result)
+            return None
+        principal, principal_status = principal_result
+        if not principal:
+            return None
+
+        principal_id = str(principal.get("id") or "").lower()
+        if not principal_id:
+            return None
+        relationships = initial_results[1]
+        if isinstance(relationships, Exception):
+            relationships = []
+        if principal_id != requested_id:
+            relationships = await fetch_relationships(principal_id)
+        if isinstance(relationships, list):
+            for result in relationships:
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+
+        def unpack_result(result) -> tuple[list[dict], dict[str, object]]:
+            if (
+                isinstance(result, tuple)
+                and len(result) == 2
+                and isinstance(result[0], list)
+                and isinstance(result[1], dict)
+            ):
+                return result
+            return [], _source_status(
+                "PARCIAL",
+                detail="No se pudo completar una consulta de relaciones del agente.",
+            )
+
+        owner_records, owner_status = unpack_result(
+            relationships[0] if len(relationships) > 0 else None
+        )
+        application_grants, role_status = unpack_result(
+            relationships[1] if len(relationships) > 1 else None
+        )
+        delegated_grants, delegated_status = unpack_result(
+            relationships[2] if len(relationships) > 2 else None
+        )
+        graph_result = initial_results[2]
+        graph_records, _ = unpack_result(
+            graph_result if not isinstance(graph_result, Exception) else None
+        )
+        graph_resource = next(iter(graph_records), {})
+        graph_resource_id = str(graph_resource.get("id") or "").lower()
+        graph_roles = {
+            str(role.get("id", "")).lower(): str(role.get("value", ""))
+            for role in graph_resource.get("appRoles", [])
+            if isinstance(role, dict) and role.get("id")
+        }
+
+    graph_delegated = [
+        grant for grant in delegated_grants
+        if graph_resource_id
+        and str(grant.get("resourceId", "")).lower() == graph_resource_id
+    ]
+    graph_application_grants = [
+        grant for grant in application_grants
+        if graph_resource_id
+        and str(grant.get("resourceId", "")).lower() == graph_resource_id
+    ]
+    delegated_permissions = sorted({
+        scope
+        for grant in delegated_grants
+        for scope in str(grant.get("scope", "")).split()
+    })
+    application_permissions = sorted({
+        graph_roles.get(
+            str(grant.get("appRoleId", "")).lower(),
+            f"AppRole:{grant.get('appRoleId', '')}",
+        )
+        for grant in application_grants
+        if grant.get("appRoleId")
+    })
+    owner_details = [
+        {
+            "id": str(owner.get("id", "")),
+            "displayName": str(owner.get("displayName") or ""),
+            "userPrincipalName": str(owner.get("userPrincipalName") or ""),
+        }
+        for owner in owner_records
+        if owner.get("id")
+    ]
+    consent_types = {
+        str(grant.get("consentType", "")).lower()
+        for grant in delegated_grants
+    }
+    user_ids = {
+        str(grant.get("principalId", "")).lower()
+        for grant in delegated_grants
+        if grant.get("principalId")
+    }
+    if "allprincipals" in consent_types or application_grants:
+        consent = "Administrador"
+    elif delegated_grants:
+        consent = f"Usuario ({max(len(user_ids), 1)})"
+    else:
+        consent = "Ninguno"
+
+    notes = str(principal.get("notes") or "")
+    environment_id, bot_id = _extract_agent_identity_metadata(notes)
+    platform, is_agent, used_by_ai = _platform_for_record({
+        "nombre": _record_name(principal),
+        "tags": _clean_tags(principal.get("tags")),
+        "servicePrincipalType": principal.get("servicePrincipalType", ""),
+        "_explicitPlatform": "",
+        "_agentIdentity": str(
+            principal.get("servicePrincipalType", "")
+        ).lower() == "agentidentity",
+        "_catalog": False,
+    })
+    enabled = principal.get("accountEnabled") is not False
+    owners_verified = owner_status.get("estado") == "COMPLETA"
+    item = {
+        "nombre": _record_name(principal) or "Agente sin nombre",
+        "objectId": str(principal.get("id") or ""),
+        "appId": str(principal.get("appId") or ""),
+        "id": str(principal.get("id") or ""),
+        "creadoEl": principal.get("createdDateTime") or "",
+        "plataforma": platform,
+        "esAgenteIA": is_agent,
+        "usadoPorAgentesIA": used_by_ai,
+        "servicePrincipalType": principal.get("servicePrincipalType", ""),
+        "servicePrincipalObjectId": principal_id,
+        "accountEnabled": enabled,
+        "enabled": enabled,
+        "estado": "Habilitado" if enabled else "Deshabilitado",
+        "environmentId": environment_id,
+        "botId": bot_id,
+        "_searchNotes": notes,
+        "tags": _clean_tags(principal.get("tags")),
+        "propietarios": owner_details,
+        "propietariosVerificados": owners_verified,
+        "sinPropietario": owners_verified and not owner_details,
+        "permisosDelegados": delegated_permissions,
+        "permisosAplicacion": application_permissions,
+        "permisos": sorted(set(delegated_permissions + application_permissions)),
+        "oauthGrants": delegated_grants,
+        "graphOauthGrants": graph_delegated,
+        "applicationGrants": application_grants,
+        "graphApplicationGrants": graph_application_grants,
+        "tipoConsentimiento": consent,
+        "usuariosConsentidos": len(user_ids),
+        "tipoPermiso": (
+            "Mixto" if delegated_grants and application_grants
+            else "Delegado" if delegated_grants
+            else "Aplicación" if application_grants
+            else "Ninguno"
+        ),
+        "accesoGraphApi": (
+            "Sí" if graph_delegated or graph_application_grants else "No"
+        ),
+        "editor": "N/D",
+        "publisherName": "",
+        "verifiedPublisher": None,
+        "appOwnerOrganizationId": "",
+        "origen": "Interno",
+        "fuentesInventario": ["servicePrincipals", "directAgentLookup"],
+        "sourceIds": [str(principal.get("id") or "")],
+    }
+    _marcar_clasificacion_ia(item)
+    _apply_risk_score(item, _cargar_snapshot_defender())
+    item["estado"] = (
+        "Deshabilitado" if not item["enabled"] else "Habilitado"
+    )
+    item["id"] = item["objectId"]
+    item["sinPropietario"] = owners_verified and not owner_details
+    item["propietariosVerificados"] = owners_verified
+    if principal_status.get("estado") != "COMPLETA":
+        item["lookupEstado"] = principal_status.get("estado", "PARCIAL")
+    if role_status.get("estado") != "COMPLETA":
+        item["lookupPermisosEstado"] = role_status.get("estado", "PARCIAL")
+    if delegated_status.get("estado") != "COMPLETA":
+        item["lookupConcesionesEstado"] = delegated_status.get("estado", "PARCIAL")
+    return item
+
+
+def _peek_cached_inventory() -> dict[str, object] | None:
+    cached_inventory = _UNIFIED_AUDIT_CACHE.get("inventory")
+    if (
+        cached_inventory is None
+        or time.monotonic() >= float(_UNIFIED_AUDIT_CACHE.get("expires_at", 0))
+    ):
+        return None
+    return {
+        "inventory": cached_inventory,
+        "sources": _UNIFIED_AUDIT_CACHE.get("sources", {}),
+        "elapsed": _UNIFIED_AUDIT_CACHE.get("elapsed", 0),
+        "cacheHit": True,
+    }
+
+
 async def _get_cached_inventory(
     force_refresh: bool,
 ) -> tuple[dict[str, object] | None, str | None]:
@@ -1175,20 +1571,70 @@ def _normalize_filter_and_search(
     return aliases.get(filter_name, filter_name), search_text
 
 
+def _extract_uuid(search_term: str) -> str:
+    match = UUID_PATTERN.search(str(search_term or ""))
+    return match.group(0).lower() if match else ""
+
+
+def _matches_uuid(item: dict, identifier: str) -> bool:
+    return any(
+        str(item.get(field) or "").strip().lower() == identifier
+        for field in ("objectId", "appId", "botId", "environmentId")
+    )
+
+
+def _search_tokens(search_term: str) -> list[str]:
+    text_without_uuid = UUID_PATTERN.sub(" ", str(search_term or ""))
+    words = re.findall(r"[a-z0-9]+", normalizar_texto(text_without_uuid))
+    return list(dict.fromkeys(
+        word for word in words
+        if word not in SEARCH_STOP_WORDS and len(word) > 1
+    ))
+
+
+def _search_score(item: dict, search_term: str) -> int:
+    tokens = _search_tokens(search_term)
+    if not tokens:
+        return 0
+    fields = (
+        ("nombre", 4),
+        ("_searchNotes", 1),
+        ("plataforma", 2),
+        ("objectId", 4),
+        ("appId", 4),
+        ("botId", 4),
+        ("environmentId", 4),
+        ("editor", 1),
+    )
+    normalized_fields = [
+        (normalizar_texto(item.get(field, "")), weight)
+        for field, weight in fields
+    ]
+    matched_tokens = 0
+    score = 0
+    for token in tokens:
+        weight = max(
+            (
+                field_weight
+                for field_value, field_weight in normalized_fields
+                if token in field_value
+            ),
+            default=0,
+        )
+        if weight:
+            matched_tokens += 1
+            score += weight
+    minimum_matches = max(1, (len(tokens) + 1) // 2)
+    return score if matched_tokens >= minimum_matches else 0
+
+
 def _matches_search(item: dict, search_term: str) -> bool:
     if not search_term:
         return True
-    fields = (
-        "nombre",
-        "objectId",
-        "appId",
-        "plataforma",
-        "editor",
-    )
-    return any(
-        search_term in normalizar_texto(item.get(field, ""))
-        for field in fields
-    )
+    identifier = _extract_uuid(search_term)
+    if identifier and _matches_uuid(item, identifier):
+        return True
+    return _search_score(item, search_term) > 0
 
 
 def _build_response(
@@ -1196,13 +1642,33 @@ def _build_response(
     filter_name: str,
     search_term: str,
     limit: int,
+    direct_record: dict | None = None,
 ) -> dict[str, object]:
     inventory = data["inventory"]
     sources = data["sources"]
-    filtered = [
-        item for item in inventory
-        if _matches_search(item, search_term)
-    ]
+    search_inventory = list(inventory)
+    if direct_record and not any(
+        _matches_uuid(item, _extract_uuid(search_term))
+        for item in search_inventory
+    ):
+        search_inventory.append(direct_record)
+    identifier = _extract_uuid(search_term)
+    if identifier:
+        filtered = [
+            item for item in search_inventory
+            if _matches_uuid(item, identifier)
+        ]
+        if not filtered:
+            textual_search = UUID_PATTERN.sub(" ", search_term)
+            filtered = [
+                item for item in search_inventory
+                if _matches_search(item, textual_search)
+            ]
+    else:
+        filtered = [
+            item for item in search_inventory
+            if _matches_search(item, search_term)
+        ] if search_term else search_inventory
     if filter_name == "riesgo":
         filtered = [
             item for item in filtered
@@ -1220,6 +1686,7 @@ def _build_response(
 
     filtered.sort(
         key=lambda item: (
+            _search_score(item, search_term) if search_term else 0,
             int(item.get("puntuacionRiesgo", 0)),
             normalizar_texto(item.get("nombre", "")),
         ),
@@ -1299,7 +1766,12 @@ def _build_response(
         f"{metricas['agentesEnRiesgo']} agentes con riesgo >= {UMBRAL_RIESGO_ALTO}. "
         f"Cobertura: {metricas['coberturaFuentes']}."
     )
-    if filter_name == "riesgo":
+    if search_term and not filtered:
+        executive_summary = (
+            "No se encontró una coincidencia en las fuentes disponibles para "
+            f"'{search_term}'. Cobertura: {metricas['coberturaFuentes']}."
+        )
+    elif filter_name == "riesgo":
         executive_summary = (
             f"Elementos con puntuación de riesgo >= {UMBRAL_RIESGO_ALTO}: "
             f"{len(filtered)}. Resultados ordenados por riesgo descendente."
@@ -1309,7 +1781,10 @@ def _build_response(
             f"Filtro {filter_name}: {len(filtered)} resultados. "
             f"Cobertura: {metricas['coberturaFuentes']}."
         )
-    top_records = filtered[:limit]
+    top_records = [
+        {key: value for key, value in item.items() if key != "_searchNotes"}
+        for item in filtered[:limit]
+    ]
     compatibility_agent_metrics = {
         "totalAgentes": len(inventory),
         "totalAplicaciones": metricas["aplicacionesOAuthDefender"],
@@ -1339,6 +1814,57 @@ def _build_response(
         "cacheTtlSegundos": CACHE_TTL_SECONDS,
         "cacheHit": data.get("cacheHit", False),
     }
+
+
+def _format_governance_card(item: dict) -> str:
+    owners = item.get("propietarios", [])
+    if owners:
+        owner_labels = [
+            " — ".join(
+                value for value in (
+                    str(owner.get("displayName") or "").strip(),
+                    str(owner.get("userPrincipalName") or "").strip(),
+                )
+                if value
+            ) or str(owner.get("id") or "")
+            for owner in owners
+        ]
+        owner_summary = "; ".join(owner_labels)
+    elif item.get("propietariosVerificados"):
+        owner_summary = "SIN PROPIETARIO"
+    else:
+        owner_summary = "No verificado (no se pudo confirmar la propiedad)"
+
+    delegated = item.get("permisosDelegados", [])
+    application = item.get("permisosAplicacion", [])
+    if not delegated:
+        delegated = ["Ninguno"]
+    if not application:
+        application = ["Ninguno"]
+    state = (
+        "Deshabilitado"
+        if item.get("estado") == "Deshabilitado" or item.get("enabled") is False
+        else "Activo / Habilitado"
+    )
+    created = item.get("creadoEl") or "N/D"
+    return "\n".join((
+        "Ficha Técnica de Gobernanza",
+        f"Nombre registrado en Entra ID: {item.get('nombre') or 'N/D'}",
+        f"Plataforma: {item.get('plataforma') or 'N/D'}",
+        f"Object ID: {item.get('objectId') or 'N/D'}",
+        f"Application ID: {item.get('appId') or 'N/D'}",
+        f"Power Platform Environment ID: {item.get('environmentId') or 'N/D'}",
+        f"Bot ID: {item.get('botId') or 'N/D'}",
+        f"Estado: {state}",
+        f"Fecha de creación: {created}",
+        f"Propietarios / Patrocinadores: {owner_summary}",
+        f"Puntuación de riesgo: {item.get('puntuacionRiesgo', 0)}/100 "
+        f"({item.get('nivelRiesgo', 'N/D')})",
+        f"Permisos delegados: {', '.join(delegated)}",
+        f"Permisos de aplicación: {', '.join(application)}",
+        f"Acceso a Graph API: {item.get('accesoGraphApi', 'No')}",
+        f"Nivel de privilegio: {item.get('nivelPrivilegio', 'N/D')}",
+    ))
 
 
 @bp_audit.route(
@@ -1384,9 +1910,53 @@ async def get_full_audit(req: func.HttpRequest) -> func.HttpResponse:
         raw_force_refresh is True
         or str(raw_force_refresh).strip().lower() in {"true", "1", "yes", "si"}
     )
+    identifier = _extract_uuid(search_term)
     request_started = time.monotonic()
-    data, error = await _get_cached_inventory(force_refresh)
-    if error or data is None:
+    data = None
+    error = None
+    direct_record = None
+    cached_data = None if force_refresh else _peek_cached_inventory()
+    if identifier:
+        cache_has_exact_match = bool(
+            cached_data
+            and any(
+                _matches_uuid(item, identifier)
+                for item in cached_data.get("inventory", [])
+            )
+        )
+        if cache_has_exact_match:
+            data = cached_data
+        else:
+            direct_record = await fetch_single_agent_by_id(identifier)
+            if force_refresh:
+                data, error = await _get_cached_inventory(True)
+            else:
+                data = cached_data
+                if data is None and direct_record is None:
+                    data, error = await _get_cached_inventory(False)
+    else:
+        data, error = await _get_cached_inventory(force_refresh)
+
+    if data is None and direct_record:
+        data = {
+            "inventory": [direct_record],
+            "sources": {
+                "servicePrincipals": _source_status(
+                    "PARCIAL",
+                    1,
+                    "Ficha obtenida mediante lookup puntual; el inventario general no estuvo disponible.",
+                ),
+                "agentIdentities": _source_status(
+                    "PARCIAL",
+                    1,
+                    "Ficha obtenida mediante lookup puntual; la colección completa no se verificó.",
+                ),
+            },
+            "elapsed": 0,
+            "cacheHit": False,
+        }
+
+    if data is None:
         return _json_response({
             "status": "ERROR",
             "message": error or "No se pudo obtener el inventario.",
@@ -1396,7 +1966,28 @@ async def get_full_audit(req: func.HttpRequest) -> func.HttpResponse:
             "totalEncontrados": 0,
             "agentes": [],
         }, 502)
-    payload = _build_response(data, filter_name, search_term, limit)
+    payload = _build_response(
+        data,
+        filter_name,
+        search_term,
+        limit,
+        direct_record=direct_record,
+    )
+    if (
+        payload["totalEncontrados"] <= 5
+        and len(payload["agentes"]) == payload["totalEncontrados"]
+        and payload["agentes"]
+        and search_term
+    ):
+        cards = [
+            _format_governance_card(item)
+            for item in payload["agentes"]
+        ]
+        payload["respuestaEjecutiva"] = "\n\n".join(cards)
+        if len(payload["agentes"]) == 1:
+            payload["fichaTecnica"] = payload["agentes"][0]
+    if direct_record:
+        payload["lookupDirecto"] = True
     payload["tiempoRespuestaSegundos"] = round(
         time.monotonic() - request_started,
         3,

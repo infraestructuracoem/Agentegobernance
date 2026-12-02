@@ -663,6 +663,135 @@ class AuditEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(second["cacheHit"])
         collect.assert_awaited_once()
 
+    async def test_mixed_name_and_uuid_returns_exact_governance_card(self):
+        object_id = "00387699-c4ab-4f4c-8b2a-d8b6aad3b1c1"
+
+        class SearchRequest:
+            method = "GET"
+            params = {
+                "filter": "all",
+                "search": (
+                    "D365 Sales FIRE Agent - Generador de valoraciones "
+                    f"(Microsoft Copilot Studio) {object_id}"
+                ),
+                "limit": "10",
+            }
+
+        inventory_data = {
+            "inventory": [{
+                "nombre": "D365 Sales FIRE Agent - Rating Generator",
+                "objectId": object_id,
+                "appId": "523ca96f-7f7e-860a-1a56-e9e5e1818baf",
+                "environmentId": "b0ef7455-c3fe-43d6-9189-c5d4bfe23f3d",
+                "botId": "523ca96f-7f7e-860a-1a56-e9e5e1818baf",
+                "plataforma": "Copilot Studio",
+                "estado": "Habilitado",
+                "enabled": True,
+                "creadoEl": "2026-01-15T12:00:00Z",
+                "_searchNotes": "Generador de valoraciones",
+                "propietarios": [],
+                "propietariosVerificados": True,
+                "sinPropietario": True,
+                "permisosDelegados": ["User.Read.All"],
+                "permisosAplicacion": [],
+                "puntuacionRiesgo": 70,
+                "nivelRiesgo": "CRITICO",
+                "nivelPrivilegio": "ELEVADO",
+                "accesoGraphApi": "Sí",
+                "esAgenteIA": True,
+                "fuentesInventario": ["servicePrincipals", "agentIdentities"],
+            }],
+            "sources": {
+                "servicePrincipals": {"estado": "COMPLETA", "registros": 1},
+            },
+            "elapsed": 0.1,
+            "cacheHit": True,
+        }
+        with patch.object(
+            audit_endpoint,
+            "_peek_cached_inventory",
+            return_value=inventory_data,
+        ), patch.object(
+            audit_endpoint,
+            "fetch_single_agent_by_id",
+            new=AsyncMock(),
+        ) as direct_lookup:
+            response = await audit_endpoint.get_full_audit(SearchRequest())
+
+        payload = json.loads(response.get_body())
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(1, payload["totalEncontrados"])
+        self.assertEqual(object_id, payload["agentes"][0]["objectId"])
+        self.assertIn("Ficha Técnica de Gobernanza", payload["respuestaEjecutiva"])
+        self.assertIn("Power Platform Environment ID", payload["respuestaEjecutiva"])
+        self.assertIn("SIN PROPIETARIO", payload["respuestaEjecutiva"])
+        self.assertEqual(object_id, payload["fichaTecnica"]["objectId"])
+        direct_lookup.assert_not_awaited()
+
+    def test_text_search_scores_tokens_across_name_notes_and_platform(self):
+        item = {
+            "nombre": "D365 Sales FIRE Agent",
+            "_searchNotes": "Generador de valoraciones",
+            "plataforma": "Microsoft Copilot Studio",
+        }
+
+        self.assertTrue(audit_endpoint._matches_search(
+            item,
+            "D365 Generador de VALORACIONES",
+        ))
+
+    async def test_uuid_lookup_uses_live_graph_before_cold_inventory_collection(self):
+        object_id = "00387699-c4ab-4f4c-8b2a-d8b6aad3b1c1"
+
+        class SearchRequest:
+            method = "GET"
+            params = {
+                "filter": "all",
+                "search": f"D365 Sales FIRE Agent {object_id}",
+            }
+
+        direct_record = {
+            "nombre": "D365 Sales FIRE Agent",
+            "objectId": object_id,
+            "appId": "app-1",
+            "plataforma": "Dynamics 365 Agent",
+            "enabled": True,
+            "estado": "Habilitado",
+            "creadoEl": "2026-01-15T12:00:00Z",
+            "propietarios": [],
+            "propietariosVerificados": True,
+            "sinPropietario": True,
+            "permisosDelegados": [],
+            "permisosAplicacion": [],
+            "puntuacionRiesgo": 35,
+            "nivelRiesgo": "BAJO",
+            "nivelPrivilegio": "NINGUNO",
+            "accesoGraphApi": "No",
+            "esAgenteIA": True,
+            "fuentesInventario": ["servicePrincipals", "directAgentLookup"],
+        }
+        with patch.object(
+            audit_endpoint,
+            "_peek_cached_inventory",
+            return_value=None,
+        ), patch.object(
+            audit_endpoint,
+            "fetch_single_agent_by_id",
+            new=AsyncMock(return_value=direct_record),
+        ) as direct_lookup, patch.object(
+            audit_endpoint,
+            "_get_cached_inventory",
+            new=AsyncMock(),
+        ) as collect_inventory:
+            response = await audit_endpoint.get_full_audit(SearchRequest())
+
+        payload = json.loads(response.get_body())
+        self.assertEqual(200, response.status_code)
+        direct_lookup.assert_awaited_once_with(object_id)
+        collect_inventory.assert_not_awaited()
+        self.assertEqual(object_id, payload["agentes"][0]["objectId"])
+        self.assertTrue(payload["lookupDirecto"])
+
 
 class AsyncGraphRequestTests(unittest.IsolatedAsyncioTestCase):
     async def test_access_token_is_cached_per_scope(self):
@@ -790,15 +919,22 @@ class AsyncGraphRequestTests(unittest.IsolatedAsyncioTestCase):
             elif path == "/v1.0/applications":
                 body = {"value": [app_registration]}
             elif path == "/beta/copilot/admin/catalog/packages":
+                return httpx.Response(403, json={"error": "forbidden"})
+            elif path == "/beta/servicePrincipals/microsoft.graph.agentIdentity":
                 body = {"value": [{
-                    "id": "package-1",
+                    "id": "sp-1",
                     "appId": "agent-app",
                     "displayName": "COEM Copilot Studio Agent",
-                    "platform": "Copilot Studio",
-                    "state": "Available",
+                    "servicePrincipalType": "AgentIdentity",
+                    "accountEnabled": True,
+                    "createdDateTime": "2026-01-15T12:00:00Z",
+                    "notes": (
+                        "Power Platform Environment: "
+                        "'b0ef7455-c3fe-43d6-9189-c5d4bfe23f3d', "
+                        "Bot Id: '523ca96f-7f7e-860a-1a56-e9e5e1818baf'"
+                    ),
+                    "tags": [],
                 }]}
-            elif path == "/beta/agentIdentities":
-                return httpx.Response(403, json={"error": "forbidden"})
             elif path == "/v1.0/oauth2PermissionGrants":
                 body = {"value": [{
                     "id": "grant-1",
@@ -874,11 +1010,186 @@ class AsyncGraphRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("Mixto", item["tipoPermiso"])
         self.assertEqual("Administrador", item["tipoConsentimiento"])
         self.assertIn("Files.ReadWrite.All", item["permisos"])
+        self.assertEqual(
+            "b0ef7455-c3fe-43d6-9189-c5d4bfe23f3d",
+            item["environmentId"],
+        )
+        self.assertEqual(
+            "523ca96f-7f7e-860a-1a56-e9e5e1818baf",
+            item["botId"],
+        )
         self.assertTrue(item["sinPropietario"])
         self.assertEqual(
-            {"servicePrincipals", "applications", "catalog"},
+            {"servicePrincipals", "applications", "agentIdentities"},
             set(item["fuentesInventario"]),
         )
+        self.assertEqual(
+            "PARCIAL",
+            result["sources"]["agent365PackageManagement"]["estado"],
+        )
+
+    async def test_agent_identity_cast_400_uses_paged_filter_fallback(self):
+        requests_seen = []
+
+        def handler(request):
+            requests_seen.append(request)
+            if request.url.path == "/beta/servicePrincipals/microsoft.graph.agentIdentity":
+                return httpx.Response(400, json={"error": "invalid cast"})
+            if request.url.path == "/beta/servicePrincipals":
+                if request.url.params.get("$skip") == "1":
+                    return httpx.Response(200, json={
+                        "value": [{
+                            "id": "agent-2",
+                            "servicePrincipalType": "AgentIdentity",
+                        }],
+                    })
+                return httpx.Response(200, json={
+                    "value": [{"id": "agent-1", "servicePrincipalType": "AgentIdentity"}],
+                    "@odata.nextLink": (
+                        "https://graph.microsoft.com/beta/servicePrincipals"
+                        "?$filter=servicePrincipalType%20eq%20%27AgentIdentity%27"
+                        "&$skip=1"
+                    ),
+                })
+            raise AssertionError(f"Unexpected URL: {request.url}")
+
+        async with httpx.AsyncClient(
+            headers={"ConsistencyLevel": "eventual"},
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            identities, status = await audit_endpoint.fetch_agent_identities(
+                client,
+                asyncio.Semaphore(2),
+            )
+
+        self.assertEqual(["agent-1", "agent-2"], [item["id"] for item in identities])
+        self.assertEqual("COMPLETA", status["estado"])
+        self.assertEqual(3, len(requests_seen))
+        self.assertTrue(all(
+            request.headers.get("ConsistencyLevel") == "eventual"
+            for request in requests_seen
+        ))
+        self.assertNotIn(
+            "verifiedPublisher",
+            requests_seen[0].url.params.get("$select", ""),
+        )
+        self.assertNotIn(
+            "appOwnerOrganizationId",
+            requests_seen[0].url.params.get("$select", ""),
+        )
+        self.assertIn(
+            "servicePrincipalType eq 'AgentIdentity'",
+            requests_seen[1].url.params.get("$filter", ""),
+        )
+        self.assertEqual("true", requests_seen[1].url.params.get("$count"))
+        self.assertNotIn(
+            "verifiedPublisher",
+            requests_seen[1].url.params.get("$select", ""),
+        )
+        self.assertNotIn(
+            "appOwnerOrganizationId",
+            requests_seen[1].url.params.get("$select", ""),
+        )
+
+    async def test_single_agent_lookup_falls_back_to_app_id_and_enriches_record(self):
+        requested_id = "00387699-c4ab-4f4c-8b2a-d8b6aad3b1c1"
+        resolved_id = "10000000-0000-0000-0000-000000000001"
+        graph_id = "20000000-0000-0000-0000-000000000002"
+        requests_seen = []
+
+        def handler(request):
+            requests_seen.append(request)
+            path = request.url.path
+            query_filter = request.url.params.get("$filter", "")
+            if path == f"/beta/servicePrincipals/{requested_id}":
+                return httpx.Response(404, json={"error": "not found"})
+            if path == "/beta/servicePrincipals" and "appId eq" in query_filter:
+                return httpx.Response(200, json={"value": [{
+                    "id": resolved_id,
+                    "appId": requested_id,
+                    "displayName": "D365 Sales FIRE Agent",
+                    "servicePrincipalType": "AgentIdentity",
+                    "accountEnabled": True,
+                    "createdDateTime": "2026-01-15T12:00:00Z",
+                    "notes": (
+                        "Power Platform Environment: "
+                        "'b0ef7455-c3fe-43d6-9189-c5d4bfe23f3d', "
+                        "Bot Id: '523ca96f-7f7e-860a-1a56-e9e5e1818baf'"
+                    ),
+                    "tags": [],
+                }]})
+            if path == "/v1.0/servicePrincipals" and audit_endpoint.GRAPH_APP_ID in query_filter:
+                return httpx.Response(200, json={"value": [{
+                    "id": graph_id,
+                    "appId": audit_endpoint.GRAPH_APP_ID,
+                    "appRoles": [{"id": "graph-role", "value": "User.Read.All"}],
+                }]})
+            if path.startswith("/v1.0/servicePrincipals/"):
+                if f"/{requested_id}/" in path:
+                    return httpx.Response(404, json={"error": "not found"})
+                if path.endswith("/owners"):
+                    return httpx.Response(200, json={"value": [{
+                        "id": "owner-1",
+                        "displayName": "Governance Owner",
+                        "userPrincipalName": "owner@coem.co",
+                    }]})
+                if path.endswith("/appRoleAssignments"):
+                    return httpx.Response(200, json={"value": [{
+                        "id": "assignment-1",
+                        "resourceId": graph_id,
+                        "appRoleId": "graph-role",
+                    }]})
+            if path == "/v1.0/oauth2PermissionGrants":
+                if requested_id in query_filter:
+                    return httpx.Response(404, json={"error": "not found"})
+                return httpx.Response(200, json={"value": [{
+                    "id": "grant-1",
+                    "clientId": resolved_id,
+                    "resourceId": graph_id,
+                    "consentType": "AllPrincipals",
+                    "scope": "User.Read.All",
+                }]})
+            raise AssertionError(f"Unexpected URL: {request.url}")
+
+        async_client = httpx.AsyncClient
+        with patch.object(
+            audit_endpoint,
+            "_get_access_token",
+            new=AsyncMock(return_value="token"),
+        ), patch.object(
+            audit_endpoint,
+            "_cargar_snapshot_defender",
+            return_value={},
+        ), patch.object(
+            audit_endpoint.httpx,
+            "AsyncClient",
+            side_effect=lambda *args, **kwargs: async_client(
+                *args,
+                transport=httpx.MockTransport(handler),
+                **kwargs,
+            ),
+        ):
+            item = await audit_endpoint.fetch_single_agent_by_id(requested_id)
+
+        self.assertIsNotNone(item)
+        self.assertEqual(resolved_id, item["objectId"])
+        self.assertEqual(requested_id, item["appId"])
+        self.assertEqual("Governance Owner", item["propietarios"][0]["displayName"])
+        self.assertEqual("Sí", item["accesoGraphApi"])
+        self.assertIn("User.Read.All", item["permisosDelegados"])
+        self.assertIn("User.Read.All", item["permisosAplicacion"])
+        self.assertEqual(
+            "b0ef7455-c3fe-43d6-9189-c5d4bfe23f3d",
+            item["environmentId"],
+        )
+        self.assertEqual(
+            "523ca96f-7f7e-860a-1a56-e9e5e1818baf",
+            item["botId"],
+        )
+        self.assertTrue(any(
+            request.url.path == f"/beta/servicePrincipals/{requested_id}"
+            for request in requests_seen
+        ))
 
 
 class FunctionSurfaceTests(unittest.TestCase):
